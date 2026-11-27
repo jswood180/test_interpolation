@@ -1,15 +1,17 @@
-"""Benchmark sweeps for the FLIR Lepton 3.5 sensor model.
+"""Benchmark sweeps for the FLIR Lepton 3.5 and 2.5 sensor models.
 
 Same pipeline, controls and significance rule as ``run_benchmark.py`` (it
 reuses that script's worker and table helpers), on a 24 x 32 window at the
-center of the Lepton 3.5 array (``SensorConfig.lepton35()``).  Writes
-``results.csv`` and ``results.md`` to ``docs/results/lepton/`` (or ``--out``),
-so the MLX90640 results in ``docs/results/`` are left untouched.
+center of the Lepton array (``SensorConfig.lepton35()`` or ``lepton25()``).
+Writes ``results.csv`` and ``results.md`` to ``docs/results/lepton/`` (3.5)
+or ``docs/results/lepton25/`` (2.5), or ``--out``, so the MLX90640 results
+in ``docs/results/`` are left untouched.
 
 Usage::
 
-    python scripts/run_lepton_benchmark.py            # full sweep
-    python scripts/run_lepton_benchmark.py --quick    # smoke run, written to a new temp directory
+    python scripts/run_lepton_benchmark.py                    # Lepton 3.5, full sweep
+    python scripts/run_lepton_benchmark.py --model lepton25   # Lepton 2.5
+    python scripts/run_lepton_benchmark.py --quick            # smoke run, written to a new temp directory
 
 Sweeps:
 
@@ -23,12 +25,15 @@ hybrid is reported only as the alternative (``BTV hybrid`` columns).
     0.5 deg (each with the default 0.2 deg drift), 0.1 deg without drift,
     and two deliberate circular wobbles scaled to the Lepton's pixel pitch
     (+/-0.25 deg at 0.5 Hz, +/-0.5 deg at 1 Hz: about the same motion in
-    pixels as the MLX +/-1-2 deg wobbles on the BAB).  K = 16 frames at
-    8.7 Hz (1.84 s), on-chip filters off, PSF 0.55 px, hybrid and
-    image-only registration, oracle, still and no-spread twins.
+    pixels as the MLX +/-1-2 deg wobbles on the BAB on the 3.5).  K = 16
+    frames at 8.7 Hz (1.84 s), on-chip filters off, the model's default
+    PSF, hybrid and image-only registration, oracle, still and no-spread
+    twins.
 ``lepton_psf``
-    True PSF sigma 0.4 / 0.55 / 0.68 / 0.85 px while the reconstruction
-    assumes 0.55 (0.68 px is the datasheet's minimum-MTF bound).
+    True PSF sigma around the model default while the reconstruction
+    assumes the default (3.5: 0.4 / 0.55 / 0.68 / 0.85 px, 0.68 the
+    datasheet minimum-MTF bound; 2.5: 0.3 / 0.4 / 0.54 / 0.7 px, 0.54 the
+    bound).
 ``lepton_netd``
     Per-frame noise 0.035 / 0.05 / 0.1 / 0.2 K (the 35-50 mK datasheet
     figures are measured with the on-chip filters on; unfiltered noise is
@@ -39,6 +44,11 @@ hybrid is reported only as the alternative (``BTV hybrid`` columns).
     no-spread twin, so compare ``motion dB`` / ``ΔHF still``.
 ``lepton_tau``
     Detector time constant 6 / 12 / 24 ms.
+``lepton_reg``
+    Registration only (gyro, gn, hybrid) against scene contrast: textured
+    scene at 0.03 / 0.1 / 0.3 / 1 / 3 K RMS, tremor 0.1 and 0.3 deg, with
+    the default random gyro bias (0.05-1 deg/s, uncalibrated) and with a
+    calibrated gyro (0.01 deg/s residual bias).
 
 All cases: 7 dead pixels (1 % of the 768 window pixels: the datasheet's
 > 99 % operability, worst case), simulated 400 Hz gyro, 2x output.
@@ -57,6 +67,8 @@ ROOT = Path(__file__).resolve().parents[1]
 for p in (ROOT, ROOT / "scripts"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
+
+import numpy as np  # noqa: E402
 
 import run_benchmark as RB  # noqa: E402
 
@@ -80,16 +92,25 @@ FILTERS = {
 }
 
 
-def build_cases(quick: bool, seeds: int | None) -> list[dict]:
+MODELS = {
+    # model -> (variant, default PSF, PSF sweep, output directory)
+    "lepton35": ("LEPTON35", 0.55, (0.4, 0.55, 0.68, 0.85), "lepton"),
+    "lepton25": ("LEPTON25", 0.4, (0.3, 0.4, 0.54, 0.7), "lepton25"),
+}
+CALIBRATED_BIAS = (0.01, -0.01, 0.01)
+
+
+def build_cases(quick: bool, seeds: int | None, model: str = "lepton35") -> list[dict]:
     n_seed = seeds if seeds is not None else (1 if quick else 5)
+    variant, psf0, psf_sweep, _ = MODELS[model]
     cases: list[dict] = []
 
     def add(sweep, **kw):
-        base = dict(sweep=sweep, scene="chart", variant="LEPTON35", motion="t0.1", refresh_hz=8.7,
+        base = dict(sweep=sweep, scene="chart", variant=variant, motion="t0.1", refresh_hz=8.7,
                     n_frames=16, psf_sigma_px=None, psf_assumed=None, scale=2, contrast_k=None,
                     image_only=False, exposure="bolometer", n_dead=N_DEAD_LEPTON, netd_frame_k=None,
                     temporal_filter_alpha=None, spatial_filter_sigma_px=None, time_constant_s=None,
-                    filters="none", reg_method="gn")
+                    filters="none", reg_method="gn", gyro_bias_dps=None, gyro="random bias")
         base.update(kw)
         for seed in range(n_seed):
             cases.append(dict(base, seed=1000 + seed))
@@ -97,21 +118,27 @@ def build_cases(quick: bool, seeds: int | None) -> list[dict]:
     if quick:
         for m in ("t0.1_nodrift", "t0.1", "lwob0.5_1hz"):
             add("lepton_central", motion=m, image_only=True)
-        add("lepton_psf", psf_sigma_px=0.68, psf_assumed=0.55)
+        add("lepton_psf", psf_sigma_px=psf_sweep[2], psf_assumed=psf0)
         add("lepton_filters", filters="temporal", **FILTERS["temporal"])
+        add("lepton_reg", scene="textured", contrast_k=0.1, gyro_bias_dps=CALIBRATED_BIAS, gyro="calibrated")
         return cases
 
     for scene in ("chart", "people", "textured"):
         for m in CENTRAL_ORDER:
             add("lepton_central", scene=scene, motion=m, image_only=True)
-    for ps in (0.4, 0.55, 0.68, 0.85):
-        add("lepton_psf", psf_sigma_px=ps, psf_assumed=0.55)
+    for ps in psf_sweep:
+        add("lepton_psf", psf_sigma_px=ps, psf_assumed=psf0)
     for nz in (0.035, 0.05, 0.1, 0.2):
         add("lepton_netd", netd_frame_k=nz)
     for name, kw in FILTERS.items():
         add("lepton_filters", filters=name, **kw)
     for tau in (0.006, 0.012, 0.024):
         add("lepton_tau", motion="t0.3", time_constant_s=tau)
+    for c in (0.03, 0.1, 0.3, 1.0, 3.0):
+        for m in ("t0.1", "t0.3"):
+            add("lepton_reg", scene="textured", contrast_k=c, motion=m)
+            add("lepton_reg", scene="textured", contrast_k=c, motion=m, gyro_bias_dps=CALIBRATED_BIAS,
+                gyro="calibrated")
     return cases
 
 
@@ -165,7 +192,7 @@ def central_tables(fr) -> list[str]:
 
 def side_tables(fr) -> list[str]:
     specs = [
-        ("lepton_psf", "psf_sigma_px", "true PSF σ px", "Reconstruction assumes 0.55 px."),
+        ("lepton_psf", "psf_sigma_px", "true PSF σ px", "Reconstruction assumes the model's default PSF."),
         ("lepton_netd", "netd_frame_k", "noise K / frame", "Per-frame temporal noise sigma."),
         ("lepton_filters", "filters", "on-chip filters",
          "temporal = IIR alpha 0.5 over the 26.1 Hz internal frames; spatial = Gaussian σ 0.5 LR px "
@@ -192,11 +219,44 @@ def side_tables(fr) -> list[str]:
     return out
 
 
+def reg_tables(fr) -> list[str]:
+    s = fr.where(sweep="lepton_reg")
+    if not len(s):
+        return []
+    out = ["### registration vs contrast\n",
+           "Registration RMS error (LR px, relative to the reference frame) on the textured scene.  "
+           "`random bias` = the default simulated gyro (bias 0.05-1 deg/s, not calibrated); "
+           "`calibrated` = 0.01 deg/s residual bias, as after measuring the bias during a still "
+           "period before the burst.  Median and mean ± std over seeds.\n"]
+    rows = []
+    for c in sorted(s.unique("contrast_k")):
+        for m in [m for m in CENTRAL_ORDER if m in s.unique("motion")]:
+            for g in ("random bias", "calibrated"):
+                d = s.where(contrast_k=c, motion=m, gyro=g)
+                if not len(d):
+                    continue
+                cells = []
+                for meth in ("gyro", "gn", "hybrid"):
+                    col = f"reg_{meth}.rms_px"
+                    v = d[col].astype(float).to_numpy()
+                    cells.append(f"{np.median(v):.3f} ({_c(d, col, 3)})")
+                rows.append([f"{c:g}", _label(m), g] + cells)
+    out.append(_t(["contrast K", "motion", "gyro", "gyro only", "image only (gn)", "hybrid"], rows))
+    out.append("")
+    return out
+
+
 def write_markdown(fr, path: Path, meta: dict) -> None:
+    variant, psf0, _, _ = MODELS[meta["model"]]
+    name = {"LEPTON35": "Lepton 3.5", "LEPTON25": "Lepton 2.5"}[variant]
+    from mlx_sr.types import SensorConfig
+
+    sensor = SensorConfig.lepton35() if variant == "LEPTON35" else SensorConfig.lepton25()
+    full = "160 x 120" if variant == "LEPTON35" else "80 x 60"
     lines = [
-        "# Lepton 3.5 benchmark results",
+        f"# {name} benchmark results",
         "",
-        "Generated by `scripts/run_lepton_benchmark.py`"
+        f"Generated by `scripts/run_lepton_benchmark.py --model {meta['model']}`"
         + (" with `--quick` (smoke run; not for conclusions)" if meta["quick"] else "")
         + f".  {meta['n_cases']} cases, {meta['runtime_s']:.0f} s wall time on {meta['jobs']} worker processes.  "
         "Mean ± sample std over seeds; simulation only.",
@@ -204,9 +264,10 @@ def write_markdown(fr, path: Path, meta: dict) -> None:
         f"Significance as in `docs/results/results.md`: paired differences marked {RB.SIG} have "
         "|mean| > 2 std / √n.",
         "",
-        "Sensor: `SensorConfig.lepton35()`, a 24 x 32 window at the center of the 160 x 120 array "
-        "(2.57 px/deg), 8.7 Hz unique frames, bolometer response with τ = 12 ms and rolling row readout "
-        "over one 26.1 Hz internal frame, 0.05 K noise per frame, FPN 0.05 K, PSF σ 0.55 px, "
+        f"Sensor: `SensorConfig.{meta['model']}()`, a 24 x 32 window at the center of the {full} array "
+        f"({sensor.px_per_deg[0]:.2f} px/deg), 8.7 Hz unique frames, bolometer response with τ = 12 ms and "
+        "rolling row readout over one 26.1 Hz internal frame, 0.05 K noise per frame, FPN 0.05 K, "
+        f"PSF σ {psf0} px, "
         f"{N_DEAD_LEPTON} dead pixels, 0.01 K quantization, on-chip filters off unless a sweep turns "
         "them on.  K = 16 frames (1.84 s), 2x output, image-only (gn) registration; the gyro hybrid is the "
         "alternative column.  "
@@ -223,17 +284,20 @@ def write_markdown(fr, path: Path, meta: dict) -> None:
     lines += central_tables(fr)
     lines += ["## Side sweeps", ""]
     lines += side_tables(fr)
+    lines += reg_tables(fr)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--model", choices=sorted(MODELS), default="lepton35")
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--seeds", type=int, default=None)
     ap.add_argument("--jobs", type=int, default=None)
     ap.add_argument("--sweeps", default=None,
-                    help="comma-separated subset: lepton_central,lepton_psf,lepton_netd,lepton_filters,lepton_tau")
+                    help="comma-separated subset: lepton_central,lepton_psf,lepton_netd,lepton_filters,lepton_tau,"
+                         "lepton_reg")
     args = ap.parse_args(argv)
     if args.out is None:
         if args.quick:
@@ -241,8 +305,8 @@ def main(argv: list[str] | None = None) -> int:
 
             args.out = Path(tempfile.mkdtemp(prefix="mlx_sr-lepton-quick-"))
         else:
-            args.out = ROOT / "docs" / "results" / "lepton"
-    cases = build_cases(args.quick, args.seeds)
+            args.out = ROOT / "docs" / "results" / MODELS[args.model][3]
+    cases = build_cases(args.quick, args.seeds, args.model)
     if args.sweeps:
         keep = set(args.sweeps.split(","))
         cases = [c for c in cases if c["sweep"] in keep]
@@ -264,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
     fr = RB.Frame(rows)
     RB.write_csv(rows, args.out / "results.csv")
     write_markdown(fr, args.out / "results.md", dict(quick=args.quick, n_cases=len(cases), runtime_s=runtime,
-                                                     jobs=jobs))
+                                                     jobs=jobs, model=args.model))
     print(f"done in {runtime:.0f} s; wrote results.csv, results.md")
     return 0
 

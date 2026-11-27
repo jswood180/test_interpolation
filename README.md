@@ -1,4 +1,4 @@
-# test_interpolation: tremor-driven super-resolution for the MLX90640 and FLIR Lepton 3.5 (simulation)
+# test_interpolation: tremor-driven super-resolution for the MLX90640 and FLIR Lepton (simulation)
 
 A Python simulation prototype that asks one question: **can small motion of a
 handheld MLX90640 (32 x 24 thermopile array) be used for multi-frame
@@ -299,13 +299,16 @@ grows toward the corners), so BAA results are optimistic.
    wobble (about ±1-2 deg at 0.5-1 Hz), the wide BAA lens, and the fastest
    subpage rate the noise allows, rather than relying on natural tremor.
 
-## FLIR Lepton 3.5
+## FLIR Lepton 3.5 and 2.5
 
 `SensorConfig.lepton35()` models a FLIR Lepton 3.5 with the same pipeline,
-controls and significance rule. Results are in
-[docs/results/lepton/results.md](docs/results/lepton/results.md) (180 cases,
-5 seeds each, `scripts/run_lepton_benchmark.py`), and the sensor facts with
-sources are in [docs/RESEARCH.md](docs/RESEARCH.md) section 10.
+controls and significance rule, and `SensorConfig.lepton25()` the Lepton
+2.5 (see "Lepton 2.5" below). Results are in
+[docs/results/lepton/results.md](docs/results/lepton/results.md) (3.5) and
+[docs/results/lepton25/results.md](docs/results/lepton25/results.md) (2.5),
+280 cases each, 5 seeds (`scripts/run_lepton_benchmark.py`). The sensor
+facts and their sources are in [docs/RESEARCH.md](docs/RESEARCH.md)
+section 10.
 
 ### What is modeled
 
@@ -437,6 +440,99 @@ Unlike on the MLX90640, BTV beats the registered average on this scene
   response and the row timing might match image-only registration. It is
   not needed on these scenes.
 
+### Lepton 2.5
+
+`SensorConfig.lepton25()` models the 80 x 60 Lepton 2.5 (17 µm, 50 deg HFOV)
+the same way: a 24 x 32 window at the array center, 1.50 px/deg (58 % of
+the 3.5), PSF σ 0.4 px, and everything else as for the 3.5. The PSF sits
+between diffraction (about 0.3-0.4 px of the bigger pixel) and the
+datasheet bound "MTF at Nyquist/2 ≥ 63 %", which gives σ ≤ 0.54 px.
+Results are in
+[docs/results/lepton25/results.md](docs/results/lepton25/results.md) (280
+cases, 5 seeds). The window covers 40 % of the 2.5's rows, against 20 % of
+the 3.5's, so the rolling-readout shear across it is twice as long.
+
+Chart scene, filters off:
+
+| motion | spread px | blur px | PSNR BTV still | PSNR BTV no-spread | PSNR BTV | spread dB | ΔHF spread | HF still → BTV |
+|---|---|---|---|---|---|---|---|---|
+| tremor 0.1 deg, no drift | 0.17 | 0.11 | 26.47 | 26.59 | 30.05 | 3.46 ± 0.63† | 0.55 ± 0.10† | 0.15 → 0.71 |
+| tremor 0.1 deg (+ drift) | 0.46 | 0.11 | 26.47 | 26.58 | 30.50 | 3.92 ± 0.63† | 0.62 ± 0.05† | 0.15 → 0.77 |
+| tremor 0.3 deg (+ drift) | 0.68 | 0.32 | 26.47 | 26.61 | 29.91 | 3.30 ± 1.33† | 0.59 ± 0.10† | 0.15 → 0.73 |
+| tremor 0.5 deg (+ drift) | 0.97 | 0.53 | 26.47 | 25.90 | 27.12 | 1.22 ± 1.01† | 0.43 ± 0.26† | 0.15 → 0.53 |
+| wobble ±0.5 deg 1 Hz | 0.91 | 0.12 | 26.47 | 26.55 | 30.47 | 3.91 ± 0.31† | 0.66 ± 0.06† | 0.15 → 0.81 |
+
+**The 2.5 does at least as well as the 3.5 on the chart, relative to its
+own pixel.** Natural tremor gives ΔHF spread 0.55-0.62†. Because its pixels
+span more angle, the same hand motion smears less of a pixel, so it
+tolerates more tremor: 0.59† at 0.3 deg (3.5: 0.19†) and 0.43† at 0.5 deg
+(3.5: none). A 24 ms time constant still leaves 0.36† at 0.3 deg (3.5:
+none). In absolute terms the 3.5 still resolves finer detail: its pixel spans
+0.39 deg against the 2.5's 0.67 deg at the array center. Super-resolving
+the 2.5 2x gives a 160 x 120 grid over 50 deg, comparable to the 3.5's
+native 160 x 120 over 57 deg, not to the 3.5 super-resolved.
+
+As on the other sensors, there is no HF gain on the people scene
+(-0.02 to 0.05). On the smooth texture the PSNR gain is smaller than on
+the 3.5 (2.40† with the ±0.5 deg wobble, 0.26-0.76† or not significant
+otherwise). The PSF assumption is again decisive. Assuming 0.4 px when the
+truth is 0.3 px makes BTV worse than the registered average (22.25 against
+24.45 dB). A true 0.54 px leaves ΔHF 0.43†, and 0.7 px leaves 0.05†.
+
+**On-chip filters are the open risk on the 2.5.** The software IDD lists
+the temporal filter, pixel noise filter (SPNR) and bad-pixel replacement
+controls for the 3.0/3.5 only. On the 2.5 only the column noise filter
+(SCNR) can be switched off. Whether the 2.5 applies temporal or pixel
+filtering that cannot be disabled is not documented. In this model the
+stand-in filters did *not* reduce the 2.5's gain (ΔHF still 0.68†
+temporal, 0.73† spatial, 0.64† both, against 0.62† off), whereas on the
+3.5 they cut it to 0.13-0.35. The spatial stand-in even raises the 2.5's
+absolute HF, which the PSF sweep would not predict. I have no explanation
+for that, and the stand-ins are guesses at undocumented filters. Treat
+the 2.5's filter behavior as unknown until it is measured: compare
+consecutive frames of a static scene, and a still burst against a burst
+with motion.
+
+### Does the Lepton need a gyro?
+
+Not on the benchmark scenes, but yes on low-contrast ones. Registration
+error (LR px RMS, median of 5 seeds, textured scene) from the
+`lepton_reg` sweeps. "Calibrated" means a 0.01 deg/s residual bias, as
+after measuring the bias during a still second before the burst.
+
+| scene contrast | tremor | 3.5 image-only | 3.5 gyro, calibrated | 3.5 hybrid, calibrated | 2.5 image-only | 2.5 gyro, calibrated | 2.5 hybrid, calibrated |
+|---|---|---|---|---|---|---|---|
+| 3 K | 0.1 deg | **0.022** | 0.223 | 0.100 | **0.022** | 0.127 | 0.088 |
+| 1 K | 0.1 deg | **0.025** | 0.223 | 0.101 | **0.021** | 0.127 | 0.092 |
+| 0.3 K | 0.1 deg | **0.086** | 0.223 | 0.098 | **0.096** | 0.127 | 0.098 |
+| 0.1 K | 0.1 deg | 1.155 | 0.223 | **0.206** | 0.672 | **0.127** | 0.167 |
+| 0.1 K | 0.3 deg | 1.694 | **0.649** | 0.795 | 0.944 | **0.367** | 0.437 |
+| 0.03 K | 0.1 deg | 1.357 | **0.223** | 0.427 | 0.787 | **0.127** | 0.387 |
+
+- **From about 0.3 K of contrast up**, image-only registration is the most
+  accurate on both Leptons, and the gyro is not needed.
+- **At 0.1 K and below**, image-only registration fails on both (0.67-1.9
+  px). Only the gyro keeps the shifts within a fraction of a pixel. With
+  the default *uncalibrated* bias the hybrid still recovers at 0.1 K,
+  because it fits the bias from the images (3.5: 0.23 px; 2.5: 0.15 px at
+  0.1 deg). At 0.03 K nothing works without calibration: every method
+  is 0.5 px or worse, and the gyro alone is 1.3-2.4 px off.
+- **The gyro errors are larger on the 3.5**, because the same angular
+  error covers 1.7 times more of its pixels.
+- **The calibrated gyro is limited by this code, not the sensor.** Its
+  0.13-0.65 px error grows with tremor speed. It comes from the
+  registration code averaging the gyro over a box window instead of the
+  bolometer response with per-row timing. Gyro noise alone would give
+  about 0.02 px. That is a lot of error against the 0.2-0.8 px of
+  sub-pixel spread natural motion provides, so super-resolution of
+  low-contrast scenes would need a Lepton-aware gyro model. Reconstruction
+  at these contrasts was not benchmarked.
+
+The current hybrid is also worse than image-only on high-contrast scenes
+(0.09-0.12 px against 0.02-0.04), so a real system should use image-only
+registration when the scene allows and fall back to the gyro when it
+doesn't.
+
 ### Next steps for hardware (Lepton)
 
 1. Over CCI, turn off the temporal filter, SCNR, SPNR and bad-pixel
@@ -447,11 +543,16 @@ Unlike on the MLX90640, BTV beats the registered average on this scene
    The sweep shows the PSF assumption decides the result.
 4. Measure the row timing and the time constant: pan quickly across an edge
    and fit the shear and lag per row.
-5. Capture about 2 s handheld (16 unique frames) and register image-only.
-   A gyro is optional on the Lepton, but it helps on low-contrast scenes and
-   for detecting bad frames.
-6. Log the VoSPI segment and frame counters so that discarded and repeated
-   frames are never mistaken for unique ones.
+5. Capture about 2 s handheld (16 unique frames) and register image-only
+   when the scene has more than a few tenths of a kelvin of contrast. Add a
+   gyro, with its bias measured during a still second before each burst,
+   for low-contrast scenes (about 0.1 K and below, where image registration
+   fails) and to detect bad frames.
+6. Log the VoSPI segment and frame counters (3.x) or packet numbers and
+   frame duplicates (2.5) so that discarded and repeated frames are never
+   mistaken for unique ones.
+7. On a Lepton 2.5, measure whether temporal or pixel filtering is applied:
+   it cannot be switched off over CCI on the 2.5 (only SCNR can).
 
 ## Install
 
@@ -471,11 +572,12 @@ pytest -q -m slow                # benchmark smoke test (run_benchmark.py --quic
 python scripts/demo.py           # writes docs/results/demo_montage.png
 python scripts/run_benchmark.py --quick   # smoke run in seconds, written to a new temp directory
 python scripts/run_benchmark.py  # full sweep: docs/results/results.{md,csv} and PNG plots
-python scripts/run_lepton_benchmark.py          # Lepton 3.5 sweeps: docs/results/lepton/results.{md,csv}
-python scripts/run_lepton_benchmark.py --quick  # Lepton smoke run, written to a new temp directory
+python scripts/run_lepton_benchmark.py                   # Lepton 3.5 sweeps: docs/results/lepton/results.{md,csv}
+python scripts/run_lepton_benchmark.py --model lepton25  # Lepton 2.5 sweeps: docs/results/lepton25/
+python scripts/run_lepton_benchmark.py --quick           # Lepton smoke run, written to a new temp directory
 ```
 
-The full Lepton benchmark (180 cases) took 430 s on 2 worker processes.
+Each full Lepton benchmark (280 cases) took 7-8 minutes on 2 worker processes.
 The full MLX90640 benchmark (690 cases) took 99 s on 31 worker processes; use
 `--jobs N` to limit the processes, `--sweeps central,k,refresh,psf,scale,reg,exposure`
 to run a subset and `--full-csv` to also write every metric column. It runs all
@@ -502,7 +604,7 @@ simulate (scene, motion, sensor, gyro) -> register -> reconstruct -> evaluate
 | `mlx_sr/metrics.py` | PSNR/SSIM, slanted-edge MTF, bar contrast, hot-spot error, flat sigma, registration RMS, high-band fidelity |
 | `mlx_sr/pipeline.py` | `run_pipeline` / `run_case`: method plus all baselines, oracle, still-twin and no-spread-twin controls, gains |
 | `scripts/run_benchmark.py` | Sweeps, `results.csv`, `results.md`, plots |
-| `scripts/run_lepton_benchmark.py` | Lepton 3.5 sweeps, `docs/results/lepton/results.{csv,md}` |
+| `scripts/run_lepton_benchmark.py` | Lepton 3.5 / 2.5 sweeps, `docs/results/lepton{,25}/results.{csv,md}` |
 | `scripts/demo.py` | Demo montage |
 | `tests/` | Forward model (MLX90640 and Lepton), registration, operators, reconstruction, metrics and pipeline tests |
 

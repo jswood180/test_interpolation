@@ -96,11 +96,13 @@ not specify per-pixel conversion timing)
     times).  The reconstruction operator assumes one shift per subpage, so
     the staggered mode is also a model-mismatch test.
 
-FLIR Lepton 3.5 mode (``SensorConfig.lepton35()``)
-    A 24 x 32 window at the center of the 120 x 160 microbolometer array, so
+FLIR Lepton mode (``SensorConfig.lepton35()`` / ``SensorConfig.lepton25()``)
+    A 24 x 32 window at the center of the microbolometer array (120 x 160
+    for the 3.5, 60 x 80 for the 2.5), so
     every scene and metric (all in LR px units) is reused unchanged while
-    the pixels get the Lepton's angular pitch (``f_px`` of the full 57 deg
-    array, about 2.57 px/deg at the center), noise, optics and timing.
+    the pixels get the Lepton's angular pitch (``f_px`` of the full array:
+    about 2.57 px/deg at the center of the 3.5's 160 px over 57 deg, 1.50
+    px/deg for the 2.5's 80 px over 50 deg), noise, optics and timing.
     ``readout="full"``: every frame reads every pixel, one "subpage" per
     frame (``subpages_per_frame == 1``, ``subpage_id == 0``,
     ``frame_index == k``), so ``n_frames`` frames give ``K = n_frames``.
@@ -184,7 +186,7 @@ class SensorConfig:
     assumptions.  The chess parity (pixel (0, 0) in subpage 0) is assumed.
     """
 
-    variant: Literal["BAA", "BAB", "LEPTON35"] = "BAB"
+    variant: Literal["BAA", "BAB", "LEPTON35", "LEPTON25"] = "BAB"
     fov_deg: tuple[float, float] = (55.0, 35.0)  # (horizontal, vertical) of the simulated window
     shape: tuple[int, int] = LR_SHAPE  # (rows, cols)
     refresh_hz: float = 8.0  # subpage rate (MLX) or unique frame rate (Lepton), 0.5-64 Hz
@@ -206,7 +208,7 @@ class SensorConfig:
     spatial_filter_sigma_px: float = 0.0  # on-chip spatial noise filter stand-in (LR px); 0 = disabled
 
     def __post_init__(self) -> None:
-        if self.variant not in ("BAA", "BAB", "LEPTON35"):
+        if self.variant not in ("BAA", "BAB", "LEPTON35", "LEPTON25"):
             raise ValueError(f"unknown variant {self.variant!r}")
         if not (0.5 <= self.refresh_hz <= 64.0):
             raise ValueError("refresh_hz must be within 0.5-64 Hz")
@@ -250,6 +252,23 @@ class SensorConfig:
         return cls(**kw)
 
     @classmethod
+    def _lepton(cls, variant: str, full_shape: tuple[int, int], hfov_deg: float,
+                defaults: dict[str, Any], overrides: dict[str, Any]) -> "SensorConfig":
+        """A 24 x 32 (or ``shape``) window at the center of a Lepton array."""
+        full_rows, full_cols = full_shape
+        rows, cols = overrides.get("shape", LR_SHAPE)
+        fx = (full_cols / 2.0) / math.tan(math.radians(hfov_deg) / 2.0)  # square pixels: fy = fx
+        fov = (2 * math.degrees(math.atan((cols / 2.0) / fx)), 2 * math.degrees(math.atan((rows / 2.0) / fx)))
+        kw: dict[str, Any] = dict(variant=variant, fov_deg=fov, shape=(rows, cols), refresh_hz=8.7,
+                                  netd_1hz_k=0.0, netd_frame_k=0.05, fpn_sigma_k=0.05, adc_lsb_k=0.01,
+                                  readout="full", exposure="bolometer", time_constant_s=0.012,
+                                  full_rows=full_rows, row_offset=(full_rows - rows) // 2,
+                                  internal_rate_factor=3)
+        kw.update(defaults)
+        kw.update(overrides)
+        return cls(**kw)
+
+    @classmethod
     def lepton35(cls, **overrides: Any) -> "SensorConfig":
         """FLIR Lepton 3.5 (160 x 120, 12 um, 57 deg HFOV): a 24 x 32 window at
         the array center (see the module docstring).
@@ -263,17 +282,25 @@ class SensorConfig:
         "MTF at Nyquist/2 >= 51 %" (box x Gaussian, sigma <= 0.68 px);
         ``fpn_sigma_k=0.05`` is an assumption (residual after FFC).
         """
-        full_rows, full_cols = 120, 160
-        rows, cols = overrides.get("shape", LR_SHAPE)
-        fx = (full_cols / 2.0) / math.tan(math.radians(57.0) / 2.0)  # square pixels: fy = fx
-        fov = (2 * math.degrees(math.atan((cols / 2.0) / fx)), 2 * math.degrees(math.atan((rows / 2.0) / fx)))
-        kw: dict[str, Any] = dict(variant="LEPTON35", fov_deg=fov, shape=(rows, cols), refresh_hz=8.7,
-                                  netd_1hz_k=0.0, netd_frame_k=0.05, fpn_sigma_k=0.05, psf_sigma_px=0.55,
-                                  adc_lsb_k=0.01, readout="full", exposure="bolometer",
-                                  time_constant_s=0.012, full_rows=full_rows,
-                                  row_offset=(full_rows - rows) // 2, internal_rate_factor=3)
-        kw.update(overrides)
-        return cls(**kw)
+        return cls._lepton("LEPTON35", (120, 160), 57.0, dict(psf_sigma_px=0.55), overrides)
+
+    @classmethod
+    def lepton25(cls, **overrides: Any) -> "SensorConfig":
+        """FLIR Lepton 2.5 (80 x 60, 17 um, 50 deg HFOV): a 24 x 32 window at
+        the array center.
+
+        Same core timing, noise and response assumptions as
+        :meth:`lepton35` (the engineering datasheet gives the family values:
+        8.7 Hz unique frames from a ~26 Hz stream, NETD < 50 mK, ~12 ms time
+        constant).  ``psf_sigma_px=0.4``: the f/1.1 diffraction Gaussian is
+        about 0.3-0.4 px of the larger 17 um pixel, and the spec floor "MTF at
+        Nyquist/2 >= 63 %" bounds it at sigma <= 0.54 px.  The temporal and
+        pixel noise filters have no documented off switch on the 2.5 (the
+        IDD lists those OEM controls for the 3.0/3.5 only), so whether they
+        apply is an open question; they are off here by default, as for the
+        3.5, and the benchmark sweeps them.
+        """
+        return cls._lepton("LEPTON25", (60, 80), 50.0, dict(psf_sigma_px=0.4), overrides)
 
     @property
     def subpages_per_frame(self) -> int:

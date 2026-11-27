@@ -245,3 +245,25 @@ def test_run_case_end_to_end(chart):
     # recovers detail above Nyquist that the no-spread twin cannot.
     assert res["shift_spread_px"] > 0.3
     assert res["spread_hf_gain"] > 0.2
+
+
+def test_lepton25_config():
+    s = SensorConfig.lepton25()
+    assert s.variant == "LEPTON25" and s.shape == (24, 32) and s.subpages_per_frame == 1
+    expect = 40.0 / math.tan(math.radians(25.0)) * math.pi / 180.0  # 80 px over 50 deg, center pitch
+    np.testing.assert_allclose(s.px_per_deg, (expect, expect), rtol=1e-12)
+    assert 1.45 < s.px_per_deg[0] < 1.55
+    assert s.full_rows == 60 and s.row_offset == 18
+    assert s.psf_sigma_px == 0.4 and s.noise_sigma_k == pytest.approx(0.05)
+    # The window's rows sit at the same relative place in a shorter array: they are read earlier
+    # in the frame than the 3.5's but over a larger fraction of it.
+    t25 = bolometer_sample_times(s, 0.0)[:, 0]
+    t35 = bolometer_sample_times(SensorConfig.lepton35(), 0.0)[:, 0]
+    assert (t25[-1] - t25[0]) > (t35[-1] - t35[0])
+
+
+def test_lepton25_static_ideal(chart):
+    s = SensorConfig.lepton25(netd_frame_k=0.0, fpn_sigma_k=0.0, n_dead=0, psf_sigma_px=0.0, adc_lsb_k=0.0)
+    cap = simulate_capture(chart, s, None, None, n_frames=2, seed=0)
+    for sp in cap.subpages:
+        np.testing.assert_allclose(sp.values, truth_at_scale(cap, 1), atol=1e-9)

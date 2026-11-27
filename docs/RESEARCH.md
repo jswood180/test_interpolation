@@ -275,9 +275,9 @@ For the kernel-regression merge, see the unofficial Python implementation of [Wr
 
 ---
 
-## 10. FLIR Lepton 3.5: sensor facts for the Lepton model
+## 10. FLIR Lepton 3.5 and 2.5: sensor facts for the Lepton models
 
-Added for `SensorConfig.lepton35()` (README, "FLIR Lepton 3.5"). Figures are from the Lepton engineering datasheet [36], the Lepton 3/3.5 data sheet [37] and the Lepton software IDD [38].
+Added for `SensorConfig.lepton35()` and `SensorConfig.lepton25()` (README, "FLIR Lepton 3.5 and 2.5"). Figures are from the Lepton engineering datasheet [36], the Lepton 3/3.5 data sheet [37] and the Lepton software IDD [38].
 
 - **Array and optics.** 160 x 120 pixels, 12 µm pitch, progressive scan, 57° HFOV (nominal), f/1.1 silicon doublet, 8-14 µm, barrel distortion under 13 % for the 3.0/3.5 [36, 37]. The 57° HFOV over 160 px gives about 2.57 px/deg at the array center, against 0.54 (BAB) and 0.20 (BAA) for the MLX90640.
 - **Frame rate.** The core runs at about 26.5 Hz (segment rate about 106 Hz, four segments per frame); each unique frame is followed by two partial, invalid frames, so the unique rate is just below 9 Hz for US export rules [36]. Data sheets give 8.7 Hz [37].
@@ -293,6 +293,8 @@ Added for `SensorConfig.lepton35()` (README, "FLIR Lepton 3.5"). Figures are fro
   OEM commands need the 0x4000 protection bit in the command ID [38]. No command to disable SBNUC is documented, and the filter algorithms and their parameters are not published **[unverified]**. Whether these settings survive a power cycle is not stated; the IDD's OEM User Defaults command saves "certain" runtime states to OTP without listing them [38].
 - **Output format.** Raw14 (16-bit words, two MSBs zero) or RGB888 [38]; with AGC disabled and TLinear enabled (the 3.5 default) each pixel is temperature in 0.01 K units, e.g. 30000 = 26.85 °C [36].
 - **Flat-field correction (FFC).** Automatic by default when a shutter is fitted: at startup, every 3 minutes (radiometric default; 5 minutes in the software default) or after a 1.5 K camera-temperature change; "FFC imminent" is flagged 52 frames (about 2 s at 26 Hz) before; FFC takes "less than a second" and the video freezes during it by default; radiometry is invalid during FFC [36, 38]. The mode can be set to manual or external [38]. Each FFC re-estimates the fixed pattern, so a burst should not straddle one.
+
+- **Lepton 2.5.** 80 x 60 pixels, 17 µm, 50° HFOV, radiometric with shutter, barrel distortion under 8 %; it streams "at 26Hz with every 3 frames repeated (effectively 8.7Hz)", 60 VoSPI packets per frame (63 with telemetry) [36]. The minimum on-axis MTF at Nyquist/2 is 63 % for the 1.5, 1.6, 2.0 and 2.5 [36], which bounds a Gaussian optics term at σ ≤ 0.54 px. Of the OEM processing controls only the Column Noise Filter (SCNR) lists the 2.5; Temporal Filter, Pixel Noise Filter (SPNR) and Bad Pixel Replacement list the 3.0/3.5 only [38]. Whether the 2.5 runs temporal or pixel filtering that cannot be switched off is not documented **[unverified]**. NETD, the time constant and operability are given only as family values [36].
 
 Consequences for super-resolution: the temporal filter blends frames taken at different poses (ghosting and loss of sub-pixel diversity); the pixel and column filters remove high-frequency content, much like a wider PSF; SBNUC adapts its fixed-pattern estimate from scene motion, so deliberate motion can shift it during a burst (not modeled); bad-pixel replacement fills defects with interpolated values that a reconstruction would treat as real samples. For a capture, turn off the temporal, pixel and column filters and bad-pixel replacement, read TLinear Raw14 with AGC off, keep the camera in high gain, and either switch FFC to manual and trigger it before each burst or start a burst only after an FFC.
 

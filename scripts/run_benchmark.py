@@ -163,12 +163,13 @@ def _scene(kind: str, contrast_k: float | None):
 def _sensor(case: dict):
     from mlx_sr.types import SensorConfig
 
-    if case["variant"] == "LEPTON35":
+    if case["variant"] in ("LEPTON35", "LEPTON25"):
         # Lepton cases (scripts/run_lepton_benchmark.py) carry only the
-        # parameters they vary; everything else is the lepton35() default.
+        # parameters they vary; everything else is the lepton35() / lepton25() default.
         kw = {k: case[k] for k in ("psf_sigma_px", "netd_frame_k", "temporal_filter_alpha",
                                    "spatial_filter_sigma_px", "time_constant_s") if case.get(k) is not None}
-        return SensorConfig.lepton35(n_dead=case.get("n_dead", N_DEAD), **kw)
+        make = SensorConfig.lepton35 if case["variant"] == "LEPTON35" else SensorConfig.lepton25
+        return make(n_dead=case.get("n_dead", N_DEAD), **kw)
     make = SensorConfig.bab if case["variant"] == "BAB" else SensorConfig.baa
     return make(refresh_hz=case["refresh_hz"], psf_sigma_px=case["psf_sigma_px"],
                 exposure=case.get("exposure", "full"), n_dead=case.get("n_dead", N_DEAD))
@@ -190,9 +191,13 @@ def run_one(case: dict) -> dict:
     row = {k: v for k, v in case.items()}
     row["motion_label"] = MOTIONS[case["motion"]][0]
     row["K"] = sensor.subpages_per_frame * case["n_frames"]
+    # A calibrated gyro (bias measured during a still period) is simulated by
+    # passing a small residual bias; None draws the default random bias.
+    gb = case.get("gyro_bias_dps")
+    gyro_cfg = GyroConfig() if gb is None else GyroConfig(bias_dps=tuple(gb))
 
-    if case["sweep"] == "reg":
-        cap = simulate_capture(scene, sensor, motion, GyroConfig(), case["n_frames"], case["seed"])
+    if case["sweep"] in ("reg", "lepton_reg"):
+        cap = simulate_capture(scene, sensor, motion, gyro_cfg, case["n_frames"], case["seed"])
         true_rel = cap.relative_true_shifts(0)
         for meth in ("gyro", "phase", "gn", "hybrid"):
             ts = time.perf_counter()
@@ -213,7 +218,7 @@ def run_one(case: dict) -> dict:
     nospread = False if sensor.temporal_filter_alpha is not None else ("btv",)
     main_reg = case.get("reg_method", "hybrid")
     alt_reg = "gn" if main_reg == "hybrid" else "hybrid"
-    res = run_case(scene, sensor, motion, GyroConfig(), case["n_frames"], case["seed"],
+    res = run_case(scene, sensor, motion, gyro_cfg, case["n_frames"], case["seed"],
                    reg_method=main_reg, method="btv", scale=case["scale"],
                    baselines=BASELINES if central else ("bicubic", "average"),
                    oracle=ORACLE if central else ("btv",),
