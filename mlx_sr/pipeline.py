@@ -105,7 +105,7 @@ from . import metrics as M
 from .motion import angles_to_shift
 from .reconstruct import reconstruct
 from .registration import CONF_REF, register
-from .sensor import simulate_capture, truth_at_scale
+from .sensor import frame_sample_times, simulate_capture, truth_at_scale
 from .types import Capture, GyroConfig, MotionConfig, MotionTrace, Registration, Scene, SensorConfig
 
 __all__ = ["run_pipeline", "run_case", "evaluate_image", "infer_ref_index", "flatten_result",
@@ -211,10 +211,18 @@ def motion_diagnostics(capture: Capture, ref_index: int = 0, n_samples: int = 33
     s = capture.relative_true_shifts(ref_index)
     spread = float(np.sqrt(np.mean(np.sum((s - s.mean(axis=0)) ** 2, axis=1))))
     blur = []
-    for sp in capture.subpages:
-        t = sp.t_start + (np.arange(n_samples) + 0.5) / n_samples * (sp.t_end - sp.t_start)
+    bolo = capture.sensor.exposure == "bolometer"
+    for k, sp in enumerate(capture.subpages):
+        if bolo:
+            # Weighted over the bolometer response, rolling rows and any
+            # temporal filter: the smear and shear within one frame.
+            t, w = frame_sample_times(capture.sensor, k)
+        else:
+            t = sp.t_start + (np.arange(n_samples) + 0.5) / n_samples * (sp.t_end - sp.t_start)
+            w = np.full(t.size, 1.0 / t.size)
         p = angles_to_shift(capture.motion.theta_at(t), capture.sensor)
-        blur.append(np.sqrt(np.mean(np.sum((p - p.mean(axis=0)) ** 2, axis=1))))
+        d = p - w @ p
+        blur.append(np.sqrt(w @ np.sum(d ** 2, axis=1)))
     return {"shift_spread_px": spread, "intra_blur_px": float(np.mean(blur))}
 
 
@@ -446,14 +454,33 @@ def nospread_trace(capture: Capture, samples_per_subpage: int = 500) -> MotionTr
     ts, th, rl = [], [], []
     has_roll = capture.motion.roll is not None
     eps = 1e-9
-    for sp in capture.subpages:
-        mid = sp.t_start + (np.arange(samples_per_subpage) + 0.5) / samples_per_subpage * (sp.t_end - sp.t_start)
-        t = np.concatenate([[sp.t_start + eps], mid, [sp.t_end - eps]])
+    bolo = capture.sensor.exposure == "bolometer"
+    if bolo:
+        if capture.sensor.temporal_filter_alpha is not None:
+            raise ValueError("nospread_trace: the temporal filter mixes overlapping frames, so "
+                             "there is no per-frame mean pose to remove; use the still twin")
+        sup = np.array([sp.t_support for sp in capture.subpages], dtype=float)
+        if np.any(sup[1:, 0] <= sup[:-1, 1]):
+            raise ValueError("nospread_trace: exposure supports overlap")
+    for k, sp in enumerate(capture.subpages):
+        # Bolometer frames: cover every sample the simulator takes (the
+        # support), slightly padded; MLX subpages: the exposure window.
+        t0, t1 = (sp.t_support[0] - 1e-6, sp.t_support[1] + 1e-6) if bolo else (sp.t_start, sp.t_end)
+        mid = t0 + (np.arange(samples_per_subpage) + 0.5) / samples_per_subpage * (t1 - t0)
+        t = np.concatenate([[t0 + eps], mid, [t1 - eps]])
         theta = capture.motion.theta_at(t)
-        th.append(theta - theta[1:-1].mean(axis=0))
+        if bolo:
+            # Remove the pose mean the frame actually sees (response-weighted,
+            # over its rolling rows), not the plain window mean.
+            tw, w = frame_sample_times(capture.sensor, k)
+            mean_th = w @ capture.motion.theta_at(tw)
+            mean_r = w @ capture.motion.roll_at(tw) if has_roll else 0.0
+        else:
+            mean_th = theta[1:-1].mean(axis=0)
+            mean_r = capture.motion.roll_at(t)[1:-1].mean() if has_roll else 0.0
+        th.append(theta - mean_th)
         if has_roll:
-            r = capture.motion.roll_at(t)
-            rl.append(r - r[1:-1].mean())
+            rl.append(capture.motion.roll_at(t) - mean_r)
         ts.append(t)
     return MotionTrace(t=np.concatenate(ts), theta=np.concatenate(th),
                        roll=np.concatenate(rl) if has_roll else None)

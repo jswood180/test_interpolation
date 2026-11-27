@@ -24,7 +24,19 @@ crime):
    samples), each at its own pose; ``true_shift`` is the mean of the read
    pixels' shifts.  Which model matches the hardware is not documented
    (assumption; see :mod:`mlx_sr.types`).
-4. Readout: chess (or interleaved) subpage masks, ``subpage_id = k % 2``.
+   With ``"bolometer"`` (FLIR Lepton) there is no integration window: each
+   pixel's signal is the footprint integral seen through the detector's
+   first-order thermal response (time constant ``tau``, truncated at
+   ``3 tau``; ``BOLOMETER_SAMPLES`` equal-weight quantile samples of the
+   truncated exponential), taken when its row is read.  Rows are read
+   progressively (rolling readout), so each row has its own pose path.
+   An optional temporal IIR filter runs over internal frames at
+   ``internal_rate_factor * refresh_hz``; an optional Gaussian spatial
+   filter (LR px) acts on each output frame after noise.  See
+   :func:`bolometer_sample_times`.
+4. Readout: chess (or interleaved) subpage masks, ``subpage_id = k % 2``;
+   ``readout="full"`` reads every pixel, ``subpage_id = 0``, one readout per
+   frame.
 5. Noise: static per-pixel FPN offsets ``N(0, fpn_sigma_k)``, temporal noise
    ``N(0, netd_1hz_k * sqrt(refresh_hz))``, quantization to ``adc_lsb_k``,
    dead pixels reading ``DEAD_VALUE``; unread pixels are NaN.
@@ -61,6 +73,10 @@ __all__ = [
     "EXPOSURE_SAMPLES_HZ",
     "EXPOSURE_STEP_PX",
     "STAGGER_SAMPLES",
+    "BOLOMETER_SAMPLES",
+    "BOLOMETER_TRUNCATION",
+    "bolometer_sample_times",
+    "frame_sample_times",
 ]
 
 EXPOSURE_SAMPLES_HZ: float = 2000.0
@@ -71,6 +87,74 @@ EXPOSURE_STEP_PX: float = 0.01
 
 STAGGER_SAMPLES: int = 2
 """Midpoint samples per pixel window in the ``"staggered"`` exposure mode."""
+
+
+BOLOMETER_SAMPLES: int = 24
+"""Equal-weight samples of the truncated exponential response per row (bolometer mode)."""
+
+BOLOMETER_TRUNCATION: float = 3.0
+"""The bolometer response is truncated at this many time constants (95 % of its weight)."""
+
+
+def _bolometer_ages(tau: float, n: int = BOLOMETER_SAMPLES) -> np.ndarray:
+    """Quantile midpoints of the exponential response truncated at ``BOLOMETER_TRUNCATION * tau``."""
+    q = (np.arange(n) + 0.5) / n
+    return -tau * np.log1p(-q * (1.0 - np.exp(-BOLOMETER_TRUNCATION)))
+
+
+def bolometer_sample_times(sensor: SensorConfig, t_read0: float) -> np.ndarray:
+    """``(rows, BOLOMETER_SAMPLES)`` pose sample times of one internal frame
+    whose window row readout starts at ``t_read0``.
+
+    Row ``i`` of the window is row ``row_offset + i`` of the whole array and
+    is read at ``t_read0 + (row_offset + i + 0.5) / full_rows * readout``;
+    its signal averages the scene over the given ages before that.
+    """
+    rows = sensor.shape[0]
+    full_rows = sensor.full_rows if sensor.full_rows is not None else rows
+    t_row = t_read0 + (sensor.row_offset + np.arange(rows) + 0.5) / full_rows * sensor.readout_period_s
+    return t_row[:, None] - _bolometer_ages(sensor.time_constant_s)[None, :]
+
+
+def _internal_frame_start(sensor: SensorConfig, j: int) -> float:
+    """Readout start of internal frame ``j`` (bolometer mode).  Offset by the
+    response length so that frame 0's samples are at ``t >= 0``."""
+    return (j / (sensor.refresh_hz * sensor.internal_rate_factor)
+            + BOLOMETER_TRUNCATION * sensor.time_constant_s)
+
+
+def _tf_weights(sensor: SensorConfig, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """Internal frame indices and IIR weights making up output frame ``k``.
+
+    Output ``k`` is internal frame ``j = f * (k + 1) - 1``
+    (``f = internal_rate_factor``; the last of each group of ``f``).  With
+    the temporal filter it is that frame of the IIR ``y_j = (1 - a) y_{j-1}
+    + a x_j`` started at ``y_0 = x_0`` (so the first frames carry a start-up
+    transient; the hardware filter runs continuously).  The same ``j`` is
+    used with and without the filter, so the filter only adds memory.
+    """
+    f = sensor.internal_rate_factor
+    a = sensor.temporal_filter_alpha
+    j_out = f * (k + 1) - 1
+    if a is None:
+        return np.array([j_out]), np.array([1.0])
+    js = np.arange(j_out + 1)
+    w = a * (1.0 - a) ** (j_out - js)
+    w[0] = (1.0 - a) ** j_out  # the IIR is initialized with x_0
+    return js, w
+
+
+def frame_sample_times(sensor: SensorConfig, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """Bolometer mode: every pose sample time behind output frame ``k`` and
+    its weight (weights sum to 1; the weighted mean pose is the frame's
+    ``true_shift`` up to the ``tan`` nonlinearity).  Returns flat arrays."""
+    js, wj = _tf_weights(sensor, k)
+    ts, ws = [], []
+    for j, w in zip(js, wj):
+        t = bolometer_sample_times(sensor, _internal_frame_start(sensor, int(j))).ravel()
+        ts.append(t)
+        ws.append(np.full(t.size, w / t.size))
+    return np.concatenate(ts), np.concatenate(ws)
 
 
 class _IntegralImage:
@@ -237,10 +321,89 @@ def _staggered_signal(source, sensor: SensorConfig, B: np.ndarray, read: np.ndar
     return m.mean(axis=0), true_shift, float(np.mean(np.any(out, axis=0)[read]))
 
 
+def _rolling_signal(source, sensor: SensorConfig, B: np.ndarray, times: np.ndarray,
+                    margin: int, hr: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """Signal of one internal bolometer frame with per-row pose paths.
+
+    ``times`` is ``(rows, S)`` (:func:`bolometer_sample_times`).  Returns
+    ``(signal (rows, cols), mean shift (2,), oob_fraction)``.
+    """
+    rows, cols = sensor.shape
+    S = times.shape[1]
+    ang = source.angles_at(times.ravel()).reshape(rows, S, 3)
+    sh = _motion.angles_to_shift(ang[..., :2], sensor)  # (rows, S, 2)
+    roll = ang[..., 2]
+    if np.any(roll != 0.0):
+        jj, iii = np.meshgrid(np.arange(cols, dtype=float), np.arange(rows, dtype=float))
+        cx, cy = cols / 2.0, rows / 2.0
+        r = roll.T[:, :, None]  # (S, rows, 1)
+        c, s_ = np.cos(r), np.sin(r)
+        xc = cx + c * (jj + 0.5 - cx) - s_ * (iii + 0.5 - cy)
+        yc = cy + s_ * (jj + 0.5 - cx) + c * (iii + 0.5 - cy)
+        X0 = (xc - 0.5 + sh[:, :, 0].T[:, :, None] + margin) * hr
+        Y0 = (yc - 0.5 + sh[:, :, 1].T[:, :, None] + margin) * hr
+        m, out = _bilinear(B, X0, Y0)
+        return m.mean(axis=0), sh.reshape(-1, 2).mean(axis=0), float(np.mean(np.any(out, axis=0)))
+    signal = np.empty((rows, cols))
+    base_x = (np.arange(cols) + margin) * hr
+    for i in range(rows):
+        offs, w = _motion_kernel(sh[i] * hr)
+        Y = np.clip((i + margin) * hr + offs[:, 1], 0, B.shape[0] - 1)
+        X = np.clip(base_x[:, None] + offs[None, :, 0], 0, B.shape[1] - 1)
+        signal[i] = B[Y[None, :], X] @ w
+    bad = (np.abs(sh[..., 0]) > margin) | (np.abs(sh[..., 1]) > margin)
+    return signal, sh.reshape(-1, 2).mean(axis=0), float(np.mean(bad))
+
+
+def _bolometer_subpages(source, sensor: SensorConfig, B: np.ndarray, K: int, margin: int, hr: int,
+                        fpn: np.ndarray, dead_mask: np.ndarray, rng_noise) -> tuple[list[Subpage], list[float]]:
+    """All output frames of a bolometer capture (see the module docstring)."""
+    rows, cols = sensor.shape
+    sigma_raw = sensor.netd_frame_k if sensor.netd_frame_k is not None else sensor.noise_sigma_k
+    cache: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
+
+    def internal(j: int):
+        if j not in cache:
+            t = bolometer_sample_times(sensor, _internal_frame_start(sensor, j))
+            sig, sh, ob = _rolling_signal(source, sensor, B, t, margin, hr)
+            noisy = sig + fpn + rng_noise.standard_normal((rows, cols)) * sigma_raw
+            cache[j] = (noisy, sh, ob)
+        return cache[j]
+
+    read = np.ones((rows, cols), dtype=bool)
+    subpages, oob = [], []
+    for k in range(K):
+        js, wj = _tf_weights(sensor, k)
+        vals = np.zeros((rows, cols))
+        shift = np.zeros(2)
+        ob = 0.0
+        for j, w in zip(js, wj):
+            noisy, sh, o = internal(int(j))
+            vals += w * noisy
+            shift += w * sh
+            ob += w * o
+        oob.append(ob)
+        if sensor.spatial_filter_sigma_px > 0:
+            vals = ndimage.gaussian_filter(vals, sensor.spatial_filter_sigma_px, mode="nearest", truncate=3.0)
+        if sensor.adc_lsb_k > 0:
+            vals = np.round(vals / sensor.adc_lsb_k) * sensor.adc_lsb_k
+        vals[dead_mask] = DEAD_VALUE
+        ts, ws = frame_sample_times(sensor, k)
+        # Equivalent box window: same weighted mean time and spread as the
+        # response (a uniform box of width sqrt(12) std has that std).
+        mu = float(ws @ ts)
+        half = float(np.sqrt(3.0 * (ws @ (ts - mu) ** 2)))
+        subpages.append(Subpage(values=vals, mask=read & ~dead_mask, subpage_id=0, t_start=mu - half,
+                                t_end=mu + half, frame_index=k, true_shift=shift,
+                                t_support=(float(ts.min()), float(ts.max()))))
+    return subpages, oob
+
+
 def simulate_capture(scene_hr: np.ndarray | Scene, sensor: SensorConfig,
                      motion_cfg: MotionConfig | MotionTrace | None, gyro_cfg: GyroConfig | None,
                      n_frames: int, seed: int) -> Capture:
-    """Simulate ``n_frames`` full frames (``K = 2 n_frames`` subpages).
+    """Simulate ``n_frames`` full frames (``K = n_frames * sensor.subpages_per_frame``
+    subpages: 2 per frame for the MLX, 1 for ``readout="full"``).
 
     ``scene_hr``: a :class:`Scene` (metadata is copied to ``capture.meta["scene"]``)
     or a raw HR array at ``hr_factor=8`` with a symmetric margin.
@@ -253,9 +416,11 @@ def simulate_capture(scene_hr: np.ndarray | Scene, sensor: SensorConfig,
         raise ValueError("n_frames must be >= 1")
     img, hr, margin, scene_meta = _scene_geometry(scene_hr, sensor)
     rows, cols = sensor.shape
-    K = 2 * n_frames
+    K = sensor.subpages_per_frame * n_frames
     T = sensor.subpage_period_s
     duration = K * T
+    if sensor.exposure == "bolometer":
+        duration += BOLOMETER_TRUNCATION * sensor.time_constant_s
 
     ss = np.random.SeedSequence(seed)
     rng_motion, rng_gyro, rng_fixed, rng_noise = (np.random.default_rng(s) for s in ss.spawn(4))
@@ -290,10 +455,15 @@ def simulate_capture(scene_hr: np.ndarray | Scene, sensor: SensorConfig,
     base_y = (np.arange(rows) + margin) * hr
     cx, cy = cols / 2.0, rows / 2.0
     sigma_n = sensor.noise_sigma_k
-    masks = [sensor.subpage_mask(0), sensor.subpage_mask(1)]
+    masks = [sensor.subpage_mask(i) for i in range(sensor.subpages_per_frame)]
 
     subpages: list[Subpage] = []
     oob = []
+    if sensor.exposure == "bolometer":
+        subpages, oob = _bolometer_subpages(source, sensor, B, K, margin, hr, fpn, dead_mask, rng_noise)
+        K = 0  # skip the MLX loop
+    elif sensor.readout == "full":
+        raise ValueError("readout='full' is only implemented with exposure='bolometer'")
     for k in range(K):
         t0, t1 = k * T, (k + 1) * T
         sid = k % 2
@@ -353,9 +523,9 @@ def simulate_capture(scene_hr: np.ndarray | Scene, sensor: SensorConfig,
 
     oob_fraction = float(np.mean(oob)) if oob else 0.0
     if oob_fraction > 0:
-        what = ("of exposure-time samples (all pixels share one shift) had footprints"
-                if sensor.exposure == "full"
-                else "of read pixels had at least one sample with a footprint")
+        what = {"full": "of exposure-time samples (all pixels share one shift) had footprints",
+                "staggered": "of read pixels had at least one sample with a footprint",
+                "bolometer": "of bolometer pose samples had footprints"}[sensor.exposure]
         warnings.warn(f"{oob_fraction:.1%} {what} outside the HR canvas (averaged over subpages); "
                       "increase margin_lr or reduce motion", RuntimeWarning, stacklevel=2)
 

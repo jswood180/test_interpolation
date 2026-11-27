@@ -1,4 +1,4 @@
-# test_interpolation: tremor-driven super-resolution for the MLX90640 (simulation)
+# test_interpolation: tremor-driven super-resolution for the MLX90640 and FLIR Lepton 3.5 (simulation)
 
 A Python simulation prototype that asks one question: **can small motion of a
 handheld MLX90640 (32 x 24 thermopile array) be used for multi-frame
@@ -299,6 +299,160 @@ grows toward the corners), so BAA results are optimistic.
    wobble (about ±1-2 deg at 0.5-1 Hz), the wide BAA lens, and the fastest
    subpage rate the noise allows, rather than relying on natural tremor.
 
+## FLIR Lepton 3.5
+
+`SensorConfig.lepton35()` models a FLIR Lepton 3.5 with the same pipeline,
+controls and significance rule. Results are in
+[docs/results/lepton/results.md](docs/results/lepton/results.md) (180 cases,
+5 seeds each, `scripts/run_lepton_benchmark.py`), and the sensor facts with
+sources are in [docs/RESEARCH.md](docs/RESEARCH.md) section 10.
+
+### What is modeled
+
+- **A 24 x 32 window at the array center.** Every scene and metric is
+  defined in sensor pixels, so the window reuses them unchanged. Its pixels
+  have the Lepton's angular pitch: 2.57 px/deg at the center (160 px over
+  57 deg), about 5 times the BAB's. The scenes are therefore physically about
+  5 times smaller, but they have the same detail relative to each sensor's
+  Nyquist.
+- **Full frames at 8.7 Hz.** Every frame reads every pixel (`readout="full"`),
+  so K = 16 frames take 1.84 s. Output frame k is every third frame of the
+  26.1 Hz internal stream.
+- **Bolometer response** (`exposure="bolometer"`). There is no integration
+  window. Each pixel sees the scene through the detector's first-order
+  thermal response (12 ms per the datasheet, truncated at 3 τ), sampled
+  when its row is read. Rows are read in order over one internal frame
+  period, so motion also shears the frame (rolling readout). The
+  reconstruction models neither the smear nor the shear.
+- **Noise and optics.** 0.05 K per frame (the datasheet NETD maximum; 35 mK
+  typical), FPN 0.05 K (assumption), 0.01 K TLinear quantization, 7 dead
+  pixels (1 % of the window, the datasheet's worst case) and a Gaussian PSF
+  of σ 0.55 px. That PSF sits between the f/1.1 diffraction estimate (about
+  0.4-0.55 px) and the datasheet bound "MTF at Nyquist/2 ≥ 51 %", which
+  gives σ ≤ 0.68 px for a Gaussian.
+- **On-chip filters**, off by default (they can be turned off over the
+  control interface, see below). The undocumented temporal filter is
+  approximated by an IIR filter (`temporal_filter_alpha`) running over the
+  internal frames. The undocumented pixel noise filter is approximated by a
+  Gaussian of σ in LR px (`spatial_filter_sigma_px`). Both are stand-ins.
+- **Registration is image-only** (`gn`). On the Lepton it reaches
+  0.02-0.04 px RMS on all three scenes for tremor up to 0.1 deg and for the
+  wobbles (0.04-0.27 px at 0.3-0.5 deg). The MLX-tuned gyro hybrid reaches
+  0.06-0.27 px. Its BTV result is significantly worse than image-only in
+  13 of the 21 central cases (by up to 2.9 dB) and significantly better in
+  one (+0.09 dB). Its gyro path treats each frame's exposure as one box
+  window and ignores the rolling readout, and it trusts the gyro too much
+  for pixels this small. The hybrid is reported as the alternative column.
+
+### On-chip processing (from the datasheet and software IDD)
+
+The Lepton pipeline includes noise filters and a scene-based
+non-uniformity correction (SBNUC) that "relies on motion within the
+scene". The software IDD documents OEM commands that switch off, on the
+3.5, the temporal filter (OEM 0x0800, set 0x71), the column noise filter
+SCNR (0x75), the pixel noise filter SPNR (0x79) and bad-pixel replacement
+(0x6D). All four are enabled by default, and OEM commands need the 0x4000
+protection bit. No command to disable SBNUC is documented. Automatic FFC
+runs every 3 minutes or after a 1.5 K temperature change, freezes the video
+for under a second and re-estimates the fixed pattern; it can be set to
+manual. AGC off with TLinear Raw14 gives temperatures in 0.01 K steps.
+
+### Results (chart scene, 5 seeds, filters off unless stated)
+
+| motion | spread px | blur px | PSNR BTV still | PSNR BTV no-spread | PSNR BTV | spread dB | ΔHF spread | HF still → BTV |
+|---|---|---|---|---|---|---|---|---|
+| tremor 0.1 deg, no drift | 0.30 | 0.17 | 26.42 | 26.64 | 30.06 | 3.42 ± 0.48† | 0.52 ± 0.10† | 0.06 → 0.58 |
+| tremor 0.1 deg (+ drift) | 0.80 | 0.17 | 26.42 | 26.63 | 30.75 | 4.12 ± 0.60† | 0.52 ± 0.07† | 0.06 → 0.58 |
+| tremor 0.3 deg (+ drift) | 1.19 | 0.51 | 26.42 | 26.14 | 28.36 | 2.21 ± 0.64† | 0.19 ± 0.08† | 0.06 → 0.23 |
+| tremor 0.5 deg (+ drift) | 1.71 | 0.84 | 26.42 | 24.21 | 25.11 | 0.90 ± 0.81† | -0.01 ± 0.07 | 0.06 → 0.03 |
+| wobble ±0.25 deg 0.5 Hz | 1.04 | 0.17 | 26.42 | 26.64 | 30.71 | 4.08 ± 0.78† | 0.55 ± 0.05† | 0.06 → 0.61 |
+| wobble ±0.5 deg 1 Hz | 1.56 | 0.19 | 26.42 | 26.62 | 30.75 | 4.13 ± 0.53† | 0.53 ± 0.06† | 0.06 → 0.58 |
+
+Side sweeps (chart, tremor 0.1 deg with drift unless stated):
+
+| sweep | setting | motion dB | ΔHF still |
+|---|---|---|---|
+| on-chip filters | none | 4.33 ± 0.62† | 0.52 ± 0.07† |
+| | temporal (IIR α 0.5) | 3.61 ± 0.80† | 0.28 ± 0.05† |
+| | spatial (σ 0.5 px) | 2.64 ± 0.40† | 0.35 ± 0.02† |
+| | both | 0.67 ± 0.52† | 0.13 ± 0.03† |
+| true PSF (assumed 0.55 px) | 0.40 px | 0.37 ± 0.32† | -1.64 ± 0.20† |
+| | 0.55 px | 4.33 ± 0.62† | 0.52 ± 0.07† |
+| | 0.68 px | 1.68 ± 0.40† | 0.17 ± 0.03† |
+| | 0.85 px | 0.52 ± 0.24† | -0.00 ± 0.03 |
+| noise per frame | 0.035 / 0.05 / 0.1 / 0.2 K | 4.44 / 4.33 / 3.97 / 3.08 (all †) | 0.54 / 0.52 / 0.47 / 0.34 (all †) |
+| time constant (tremor 0.3 deg) | 6 / 12 / 24 ms | 3.34† / 1.94† / -2.17† | 0.40† / 0.17† / -0.03 |
+
+**Does natural tremor help on the Lepton? Yes, on the chart, by the same
+criterion that rejected it on the MLX90640.** Tremor of 0.1 deg alone leaves
+0.30 px of spread between frames, against 0.01 px on the BAB. Three things
+cause that: 4.8 times more pixels per degree, a 12 ms response instead of a
+125 ms exposure (so the tremor is sampled rather than averaged into blur),
+and 8-14 times less noise per frame. With natural motion, ΔHF spread is
+0.52-0.55† in every case up to 0.1 deg of tremor. The MLX90640 had
+-0.03 to 0.04 for natural motion, and its best case was 0.44†, which needed
+a deliberate ±2 deg wobble on the BAA. A deliberate wobble adds nothing on
+top (0.53-0.55†). Larger tremor hurts again: at 0.3 deg the in-frame smear
+reaches 0.51 px and ΔHF falls to 0.19†; at 0.5 deg it is gone.
+
+**The other scenes behave as on the MLX90640.** On the people scene the prior
+already scores HF 0.80 with no motion, so the spread adds no significant HF
+except with the ±0.5 deg wobble (0.08 ± 0.08†). The smooth texture has
+almost no detail above Nyquist (HF n/a), but its PSNR rises: spread dB is
+3.1-4.8† with drift or wobble up to 0.3 deg of tremor, 1.87† at 0.5 deg
+and 0.57† without drift. That is in-band
+de-aliasing and deblurring, not super-resolution by this README's criterion.
+Unlike on the MLX90640, BTV beats the registered average on this scene
+(33.39 against 28.99 dB at 0.1 deg tremor).
+
+**What can erase the gain:**
+- **The on-chip filters.** In this model the temporal filter halves the HF
+  gain and the spatial filter cuts it by a third; together they leave a
+  quarter. Turn them off.
+- **The PSF.** A wrong PSF assumption is as damaging as on the MLX90640:
+  assuming 0.55 px when the truth is 0.40 px makes BTV worse than the
+  registered average. A real PSF wider than the datasheet bound (0.85 px)
+  leaves no HF gain at all. Measure the PSF.
+- **Unfiltered noise.** The datasheet NETD is measured with the filters on.
+  Even at 0.2 K per frame (4 times the specification) ΔHF is 0.34†.
+- **The time constant.** A slower detector (24 ms) turns 0.3 deg of tremor
+  into a loss. The datasheet's "order of 12 msec" is approximate.
+
+### Limitations specific to the Lepton model
+
+- **The filters are stand-ins.** FLIR does not document what its filters
+  do, and SBNUC, the column filter and FFC are not modeled. Turning the
+  filters off is the safe assumption to test first.
+- **Row timing is an assumption.** The model reads the rows in order over
+  one internal frame period.
+- **Center window only.** Lens distortion (under 13 % barrel) grows toward
+  the edges of the full array and is not modeled. Neither is roll, which
+  matters more over a 160-px-wide frame than over a 32-px window.
+- **The PSF is a Gaussian stand-in.** The real one is closer to an Airy
+  pattern plus aberrations and pixel crosstalk.
+- **Wide wobble does not fit the simulated scene.** The scene canvas has a
+  6 LR px margin, so wobbles on the MLX scale (±1-2 deg, which is ±2.6-5 px
+  here) cannot be simulated. On the Lepton they would only add blur anyway.
+- **The gyro hybrid was not retuned.** A version that models the bolometer
+  response and the row timing might match image-only registration. It is
+  not needed on these scenes.
+
+### Next steps for hardware (Lepton)
+
+1. Over CCI, turn off the temporal filter, SCNR, SPNR and bad-pixel
+   replacement. Read TLinear Raw14 with AGC off, in high gain.
+2. Set FFC to manual, trigger it before each burst and wait for it to
+   finish. Never let an automatic FFC fall inside a burst.
+3. Measure the PSF and px/deg with a slanted-edge target on a turntable.
+   The sweep shows the PSF assumption decides the result.
+4. Measure the row timing and the time constant: pan quickly across an edge
+   and fit the shear and lag per row.
+5. Capture about 2 s handheld (16 unique frames) and register image-only.
+   A gyro is optional on the Lepton, but it helps on low-contrast scenes and
+   for detecting bad frames.
+6. Log the VoSPI segment and frame counters so that discarded and repeated
+   frames are never mistaken for unique ones.
+
 ## Install
 
 Python 3.12 or newer.
@@ -317,9 +471,12 @@ pytest -q -m slow                # benchmark smoke test (run_benchmark.py --quic
 python scripts/demo.py           # writes docs/results/demo_montage.png
 python scripts/run_benchmark.py --quick   # smoke run in seconds, written to a new temp directory
 python scripts/run_benchmark.py  # full sweep: docs/results/results.{md,csv} and PNG plots
+python scripts/run_lepton_benchmark.py          # Lepton 3.5 sweeps: docs/results/lepton/results.{md,csv}
+python scripts/run_lepton_benchmark.py --quick  # Lepton smoke run, written to a new temp directory
 ```
 
-The full benchmark (690 cases) took 99 s on 31 worker processes; use
+The full Lepton benchmark (180 cases) took 430 s on 2 worker processes.
+The full MLX90640 benchmark (690 cases) took 99 s on 31 worker processes; use
 `--jobs N` to limit the processes, `--sweeps central,k,refresh,psf,scale,reg,exposure`
 to run a subset and `--full-csv` to also write every metric column. It runs all
 sweeps from the plan with 5 seeds each, with these deliberate trims: the
@@ -338,15 +495,16 @@ simulate (scene, motion, sensor, gyro) -> register -> reconstruct -> evaluate
 | `mlx_sr/types.py` | Shared dataclasses and conventions (shift `(dx, dy)` in LR px, grids, timing, exposure model, gyro axes) |
 | `mlx_sr/scene.py` | 8x HR scenes with metric metadata (chart, people, text, textured, flat) |
 | `mlx_sr/motion.py` | Tremor, drift and wobble synthesis, angle-to-shift, gyro simulation |
-| `mlx_sr/sensor.py` | MLX90640 forward model producing a `Capture` (subpages plus truth), full or staggered exposure, `truth_at_scale` |
+| `mlx_sr/sensor.py` | Forward model producing a `Capture` (subpages plus truth): MLX90640 full or staggered exposure, Lepton 3.5 bolometer response with rolling rows and filter stand-ins, `truth_at_scale` |
 | `mlx_sr/registration.py` | Phase correlation, masked Gauss-Newton, gyro integration, time-offset estimate, hybrid |
 | `mlx_sr/operators.py` | Sparse forward operator `A` (shift, erf-integrated box and Gaussian PSF, chess mask) |
 | `mlx_sr/reconstruct.py` | Bicubic, registered average, normalized convolution, IBP, BTV-MAP with optional FPN estimation |
 | `mlx_sr/metrics.py` | PSNR/SSIM, slanted-edge MTF, bar contrast, hot-spot error, flat sigma, registration RMS, high-band fidelity |
 | `mlx_sr/pipeline.py` | `run_pipeline` / `run_case`: method plus all baselines, oracle, still-twin and no-spread-twin controls, gains |
 | `scripts/run_benchmark.py` | Sweeps, `results.csv`, `results.md`, plots |
+| `scripts/run_lepton_benchmark.py` | Lepton 3.5 sweeps, `docs/results/lepton/results.{csv,md}` |
 | `scripts/demo.py` | Demo montage |
-| `tests/` | Forward model, registration, operators, reconstruction, metrics and pipeline tests |
+| `tests/` | Forward model (MLX90640 and Lepton), registration, operators, reconstruction, metrics and pipeline tests |
 
 ## License and status
 

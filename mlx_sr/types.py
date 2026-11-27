@@ -96,6 +96,37 @@ not specify per-pixel conversion timing)
     times).  The reconstruction operator assumes one shift per subpage, so
     the staggered mode is also a model-mismatch test.
 
+FLIR Lepton 3.5 mode (``SensorConfig.lepton35()``)
+    A 24 x 32 window at the center of the 120 x 160 microbolometer array, so
+    every scene and metric (all in LR px units) is reused unchanged while
+    the pixels get the Lepton's angular pitch (``f_px`` of the full 57 deg
+    array, about 2.57 px/deg at the center), noise, optics and timing.
+    ``readout="full"``: every frame reads every pixel, one "subpage" per
+    frame (``subpages_per_frame == 1``, ``subpage_id == 0``,
+    ``frame_index == k``), so ``n_frames`` frames give ``K = n_frames``.
+    ``exposure="bolometer"``: no integration window; each pixel's signal is
+    the scene seen through the detector's first-order thermal response
+    (``time_constant_s``, about 12 ms per the engineering datasheet),
+    truncated at ``3 tau``, sampled when its row is read.  Rows are read
+    progressively over ``row_readout_s`` (assumption: one internal frame
+    period at ``internal_rate_factor * refresh_hz``), so motion shears the
+    frame (rolling readout).  Output frame ``k`` is internal frame
+    ``j = internal_rate_factor * (k + 1) - 1``, whose readout starts at
+    ``j / (internal_rate_factor * refresh_hz) + 3 tau``.
+    ``Subpage.t_start / t_end`` are the equivalent box window (the weighted
+    mean sample time +/- sqrt(3) weighted std; it can reach slightly past
+    the last sample because the response is skewed), and
+    ``Subpage.t_support`` spans every sample; windows are not contiguous.
+    Optional on-chip filters (enabled by default on the hardware, can be
+    disabled over CCI; both off here by default): ``temporal_filter_alpha``
+    (IIR ``y <- (1 - a) y + a x`` over internal frames at
+    ``internal_rate_factor * refresh_hz``, output every
+    ``internal_rate_factor``-th internal frame; FLIR's filter is
+    undocumented, this is a stand-in) and ``spatial_filter_sigma_px`` (a
+    Gaussian in LR px standing in for the undocumented SPNR pixel noise
+    filter).  Scene-based NUC, the column noise filter, FFC and lens
+    distortion are not modeled.
+
 Temperatures
     All image values are degrees Celsius.  Dead pixels read ``DEAD_VALUE``
     (-273.15) and are ``False`` in ``Subpage.mask``.
@@ -153,29 +184,56 @@ class SensorConfig:
     assumptions.  The chess parity (pixel (0, 0) in subpage 0) is assumed.
     """
 
-    variant: Literal["BAA", "BAB"] = "BAB"
-    fov_deg: tuple[float, float] = (55.0, 35.0)  # (horizontal, vertical)
+    variant: Literal["BAA", "BAB", "LEPTON35"] = "BAB"
+    fov_deg: tuple[float, float] = (55.0, 35.0)  # (horizontal, vertical) of the simulated window
     shape: tuple[int, int] = LR_SHAPE  # (rows, cols)
-    refresh_hz: float = 8.0  # subpage rate, 0.5-64 Hz
+    refresh_hz: float = 8.0  # subpage rate (MLX) or unique frame rate (Lepton), 0.5-64 Hz
     netd_1hz_k: float = 0.25  # RMS noise at 1 Hz refresh; datasheet Table 14 average (BAB 0.25, BAA 0.14)
     fpn_sigma_k: float = 0.1  # residual per-pixel offset after calibration (assumption)
     n_dead: int = 0  # datasheet allows up to 4 defective pixels
     psf_sigma_px: float = 0.4  # Gaussian optics blur in LR px (unpublished; assumption)
     adc_lsb_k: float = 0.01  # output quantization step (assumption); 0 disables
-    readout: Literal["chess", "interleaved"] = "chess"
-    exposure: Literal["full", "staggered"] = "full"  # per-pixel timing (assumption; see module docstring)
+    readout: Literal["chess", "interleaved", "full"] = "chess"
+    exposure: Literal["full", "staggered", "bolometer"] = "full"  # per-pixel timing (see module docstring)
+    # Lepton / bolometer parameters (ignored by the MLX exposure models).
+    netd_frame_k: float | None = None  # per-frame temporal noise; overrides the sqrt(rate) MLX scaling
+    time_constant_s: float = 0.012  # detector thermal time constant ("on the order of 12 msec")
+    row_readout_s: float | None = None  # time to read all full_rows rows; None = 1 / (internal frame rate)
+    full_rows: int | None = None  # rows of the whole array (the simulated window is a crop); None = shape[0]
+    row_offset: int = 0  # first row of the window within the whole array
+    internal_rate_factor: int = 3  # internal frames per output frame (26.5 Hz vs 8.7 Hz on the Lepton 3.5)
+    temporal_filter_alpha: float | None = None  # on-chip temporal IIR filter; None = disabled
+    spatial_filter_sigma_px: float = 0.0  # on-chip spatial noise filter stand-in (LR px); 0 = disabled
 
     def __post_init__(self) -> None:
-        if self.variant not in ("BAA", "BAB"):
+        if self.variant not in ("BAA", "BAB", "LEPTON35"):
             raise ValueError(f"unknown variant {self.variant!r}")
         if not (0.5 <= self.refresh_hz <= 64.0):
             raise ValueError("refresh_hz must be within 0.5-64 Hz")
-        if self.readout not in ("chess", "interleaved"):
+        if self.readout not in ("chess", "interleaved", "full"):
             raise ValueError(f"unknown readout {self.readout!r}")
-        if self.exposure not in ("full", "staggered"):
+        if self.exposure not in ("full", "staggered", "bolometer"):
             raise ValueError(f"unknown exposure {self.exposure!r}")
-        if min(self.netd_1hz_k, self.fpn_sigma_k, self.psf_sigma_px, self.adc_lsb_k) < 0:
-            raise ValueError("noise, FPN, PSF and LSB parameters must be >= 0")
+        if min(self.netd_1hz_k, self.fpn_sigma_k, self.psf_sigma_px, self.adc_lsb_k,
+               self.spatial_filter_sigma_px) < 0:
+            raise ValueError("noise, FPN, PSF, LSB and filter parameters must be >= 0")
+        if self.netd_frame_k is not None and self.netd_frame_k < 0:
+            raise ValueError("netd_frame_k must be >= 0")
+        if self.exposure == "bolometer":
+            if self.time_constant_s <= 0:
+                raise ValueError("time_constant_s must be > 0")
+            if self.internal_rate_factor < 1:
+                raise ValueError("internal_rate_factor must be >= 1")
+            fr = self.full_rows if self.full_rows is not None else self.shape[0]
+            if not (0 <= self.row_offset and self.row_offset + self.shape[0] <= fr):
+                raise ValueError("the window rows must lie within full_rows")
+            if self.temporal_filter_alpha is not None and not (0 < self.temporal_filter_alpha <= 1):
+                raise ValueError("temporal_filter_alpha must be in (0, 1]")
+            span = 3 * self.time_constant_s + self.readout_period_s
+            if span >= self.subpage_period_s:
+                raise ValueError("3 tau plus the row readout must fit within one output frame period")
+        elif self.temporal_filter_alpha is not None:
+            raise ValueError("temporal_filter_alpha requires exposure='bolometer'")
 
     @classmethod
     def bab(cls, **overrides: Any) -> "SensorConfig":
@@ -190,6 +248,44 @@ class SensorConfig:
         kw: dict[str, Any] = dict(variant="BAA", fov_deg=(110.0, 75.0), netd_1hz_k=0.14)
         kw.update(overrides)
         return cls(**kw)
+
+    @classmethod
+    def lepton35(cls, **overrides: Any) -> "SensorConfig":
+        """FLIR Lepton 3.5 (160 x 120, 12 um, 57 deg HFOV): a 24 x 32 window at
+        the array center (see the module docstring).
+
+        Datasheet values: 8.7 Hz unique frames (26.5 Hz internal), NETD
+        < 50 mK (35 mK typical; used as the per-frame sigma, but measured with
+        the on-chip filters on, so unfiltered noise may be higher), 12 ms
+        detector time constant, TLinear resolution 0.01 K, > 99 % operable
+        pixels.  ``psf_sigma_px=0.55`` sits between the f/1.1 diffraction
+        estimate (about 0.4-0.55 px over 8-14 um) and the spec floor
+        "MTF at Nyquist/2 >= 51 %" (box x Gaussian, sigma <= 0.68 px);
+        ``fpn_sigma_k=0.05`` is an assumption (residual after FFC).
+        """
+        full_rows, full_cols = 120, 160
+        rows, cols = overrides.get("shape", LR_SHAPE)
+        fx = (full_cols / 2.0) / math.tan(math.radians(57.0) / 2.0)  # square pixels: fy = fx
+        fov = (2 * math.degrees(math.atan((cols / 2.0) / fx)), 2 * math.degrees(math.atan((rows / 2.0) / fx)))
+        kw: dict[str, Any] = dict(variant="LEPTON35", fov_deg=fov, shape=(rows, cols), refresh_hz=8.7,
+                                  netd_1hz_k=0.0, netd_frame_k=0.05, fpn_sigma_k=0.05, psf_sigma_px=0.55,
+                                  adc_lsb_k=0.01, readout="full", exposure="bolometer",
+                                  time_constant_s=0.012, full_rows=full_rows,
+                                  row_offset=(full_rows - rows) // 2, internal_rate_factor=3)
+        kw.update(overrides)
+        return cls(**kw)
+
+    @property
+    def subpages_per_frame(self) -> int:
+        """Readouts per full frame: 2 for the MLX chess/interleaved subpages, 1 for ``readout="full"``."""
+        return 1 if self.readout == "full" else 2
+
+    @property
+    def readout_period_s(self) -> float:
+        """Bolometer mode: time to read all ``full_rows`` rows (default one internal frame period)."""
+        if self.row_readout_s is not None:
+            return float(self.row_readout_s)
+        return 1.0 / (self.refresh_hz * self.internal_rate_factor)
 
     @property
     def f_px(self) -> tuple[float, float]:
@@ -211,15 +307,29 @@ class SensorConfig:
 
     @property
     def noise_sigma_k(self) -> float:
-        """Per-subpage temporal noise sigma: ``NETD_1Hz * sqrt(refresh_hz)`` (assumed scaling)."""
+        """Per-subpage (per-frame) temporal noise sigma at the output.
+
+        MLX: ``NETD_1Hz * sqrt(refresh_hz)`` (assumed scaling).  With
+        ``netd_frame_k`` set: that value, reduced by the temporal IIR filter
+        when enabled (white-noise gain ``sqrt(a / (2 - a))``).
+        """
+        if self.netd_frame_k is not None:
+            a = self.temporal_filter_alpha
+            g = 1.0 if a is None else math.sqrt(a / (2.0 - a))
+            return self.netd_frame_k * g
         return self.netd_1hz_k * math.sqrt(self.refresh_hz)
 
     def subpage_mask(self, subpage_id: int) -> np.ndarray:
         """Boolean ``(rows, cols)`` mask of the pixels read in a subpage.
 
         Chess: ``(i + j) % 2 == subpage_id``.  Interleaved: ``i % 2 == subpage_id``.
+        Full: every pixel (``subpage_id`` must be 0).
         """
         rows, cols = self.shape
+        if self.readout == "full":
+            if subpage_id != 0:
+                raise ValueError("readout='full' has a single subpage (id 0)")
+            return np.ones((rows, cols), dtype=bool)
         i, j = np.mgrid[0:rows, 0:cols]
         if self.readout == "chess":
             return ((i + j) % 2) == subpage_id
@@ -321,6 +431,12 @@ class Subpage:
     ``values``: ``(24, 32)`` degrees C, NaN where not read, ``DEAD_VALUE`` at
     dead pixels of this subpage.  ``mask``: read and not dead.
     ``true_shift``: exposure-averaged true shift ``(dx, dy)`` (truth, may be None).
+    ``t_support``: bolometer mode only, ``(earliest, latest)`` pose sample
+    time behind the readout; ``t_start / t_end`` are then the equivalent
+    box window (same weighted mean time and spread as the bolometer
+    response over the rolling rows), which is what a box-window consumer
+    such as gyro integration should average over.  None for the MLX, where
+    the window is the exposure.
     """
 
     values: np.ndarray
@@ -330,6 +446,7 @@ class Subpage:
     t_end: float
     frame_index: int
     true_shift: np.ndarray | None = None
+    t_support: tuple[float, float] | None = None
 
     @property
     def t_mid(self) -> float:

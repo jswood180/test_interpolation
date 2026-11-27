@@ -163,6 +163,12 @@ def _scene(kind: str, contrast_k: float | None):
 def _sensor(case: dict):
     from mlx_sr.types import SensorConfig
 
+    if case["variant"] == "LEPTON35":
+        # Lepton cases (scripts/run_lepton_benchmark.py) carry only the
+        # parameters they vary; everything else is the lepton35() default.
+        kw = {k: case[k] for k in ("psf_sigma_px", "netd_frame_k", "temporal_filter_alpha",
+                                   "spatial_filter_sigma_px", "time_constant_s") if case.get(k) is not None}
+        return SensorConfig.lepton35(n_dead=case.get("n_dead", N_DEAD), **kw)
     make = SensorConfig.bab if case["variant"] == "BAB" else SensorConfig.baa
     return make(refresh_hz=case["refresh_hz"], psf_sigma_px=case["psf_sigma_px"],
                 exposure=case.get("exposure", "full"), n_dead=case.get("n_dead", N_DEAD))
@@ -183,7 +189,7 @@ def run_one(case: dict) -> dict:
     motion = MotionConfig(**MOTIONS[case["motion"]][1])
     row = {k: v for k, v in case.items()}
     row["motion_label"] = MOTIONS[case["motion"]][0]
-    row["K"] = 2 * case["n_frames"]
+    row["K"] = sensor.subpages_per_frame * case["n_frames"]
 
     if case["sweep"] == "reg":
         cap = simulate_capture(scene, sensor, motion, GyroConfig(), case["n_frames"], case["seed"])
@@ -201,15 +207,21 @@ def run_one(case: dict) -> dict:
     recon_kw = {}
     if case["psf_assumed"] is not None:
         recon_kw = {m: {"psf_sigma": case["psf_assumed"]} for m in ("btv", "ibp")}
-    central = case["sweep"] == "central"
+    central = case["sweep"] in ("central", "lepton_central")
+    # The temporal filter mixes overlapping frames, so there is no no-spread
+    # twin for it (see mlx_sr.pipeline.nospread_trace); the still twin remains.
+    nospread = False if sensor.temporal_filter_alpha is not None else ("btv",)
+    main_reg = case.get("reg_method", "hybrid")
+    alt_reg = "gn" if main_reg == "hybrid" else "hybrid"
     res = run_case(scene, sensor, motion, GyroConfig(), case["n_frames"], case["seed"],
-                   reg_method="hybrid", method="btv", scale=case["scale"],
+                   reg_method=main_reg, method="btv", scale=case["scale"],
                    baselines=BASELINES if central else ("bicubic", "average"),
                    oracle=ORACLE if central else ("btv",),
                    still_control=STILL if central else ("btv",),
-                   nospread_control=("btv",),
+                   nospread_control=nospread,
                    recon_kw=recon_kw, keep_curves=central)
     row.update(flatten_result(res))
+    row["oob_fraction"] = res["capture"].meta["oob_fraction"]
     if central:
         for name in ("bicubic", "average", "btv", "btv@still"):
             curve = res["metrics"][name].get("mtf_curve")
@@ -217,17 +229,20 @@ def run_one(case: dict) -> dict:
                 f = np.linspace(0.0, 1.0, 41)
                 row.update({f"curve.{name}.{x:.3f}": float(np.interp(x, *curve)) for x in f})
     if case["image_only"]:
+        # The alternative registration of the same capture: image-only "gn"
+        # when the main one is the gyro hybrid (MLX), the hybrid when the main
+        # one is "gn" (Lepton).
         cap = res["capture"]
         ts = time.perf_counter()
-        reg = register(cap, "gn", ref_index=0)
-        row["time.register_gn_s"] = time.perf_counter() - ts
+        reg = register(cap, alt_reg, ref_index=0)
+        row[f"time.register_{alt_reg}_s"] = time.perf_counter() - ts
         alt = run_pipeline(cap, reg, "btv", case["scale"], ref_index=0, baselines=(), oracle=False,
                            recon_kw=recon_kw)
         for k, v in alt["metrics"]["btv"].items():
             if k != "mtf_curve":
-                row[f"btv@gn.{k}"] = float(v) if isinstance(v, (bool, np.bool_)) else v
-        row["reg_gn.rms_px"] = alt["registration"]["rms_px"]
-        row["gn_minus_hybrid_db"] = row["btv@gn.psnr"] - row["btv.psnr"]
+                row[f"btv@{alt_reg}.{k}"] = float(v) if isinstance(v, (bool, np.bool_)) else v
+        row[f"reg_{alt_reg}.rms_px"] = alt["registration"]["rms_px"]
+        row[f"{alt_reg}_minus_{main_reg}_db"] = row[f"btv@{alt_reg}.psnr"] - row["btv.psnr"]
     row["btv_minus_average_db"] = row["btv.psnr"] - row["average.psnr"]
     row["average_minus_bicubic_db"] = row["average.psnr"] - row["bicubic.psnr"]
     row["time.total_s"] = time.perf_counter() - t0

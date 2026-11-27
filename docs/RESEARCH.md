@@ -275,6 +275,27 @@ For the kernel-regression merge, see the unofficial Python implementation of [Wr
 
 ---
 
+## 10. FLIR Lepton 3.5: sensor facts for the Lepton model
+
+Added for `SensorConfig.lepton35()` (README, "FLIR Lepton 3.5"). Figures are from the Lepton engineering datasheet [36], the Lepton 3/3.5 data sheet [37] and the Lepton software IDD [38].
+
+- **Array and optics.** 160 x 120 pixels, 12 µm pitch, progressive scan, 57° HFOV (nominal), f/1.1 silicon doublet, 8-14 µm, barrel distortion under 13 % for the 3.0/3.5 [36, 37]. The 57° HFOV over 160 px gives about 2.57 px/deg at the array center, against 0.54 (BAB) and 0.20 (BAA) for the MLX90640.
+- **Frame rate.** The core runs at about 26.5 Hz (segment rate about 106 Hz, four segments per frame); each unique frame is followed by two partial, invalid frames, so the unique rate is just below 9 Hz for US export rules [36]. Data sheets give 8.7 Hz [37].
+- **Detector response.** "The detector time constant is on the order of 12 msec" [36]. There is no integration window as on the MLX90640: the bolometer low-pass filters the scene in time. Row timing within a frame is not documented; the model assumes the rows are sampled in order over one internal frame period **[assumption]**.
+- **Noise and resolution.** NETD < 50 mK in radiometry mode, 35 mK typical [36]. The minimum on-axis MTF at Nyquist/2 is 51 % for the 3.0/3.5 [36]; with a pixel box (sinc 0.90 at Nyquist/2) and a Gaussian optics term this bounds the Gaussian at σ ≤ 0.68 px. The diffraction-limited Gaussian at f/1.1 is about 0.4-0.55 px over 8-14 µm (σ ≈ 0.42 λ N) **[estimate]**.
+- **Operability.** More than 99.0 % non-defective pixels, single-pixel defects only (no clusters) [36].
+- **On-chip processing.** The pipeline includes image filters "designed to enhance signal-to-noise ratio (SNR) by eliminating temporal noise and residual non-uniformity", including a scene-based non-uniformity correction (SBNUC) that "relies on motion within the scene" [36]. The IDD lists OEM commands to switch individual stages off, all supported on the 3.5 and all enabled by default [38]:
+  - Temporal Filter Control (OEM 0x0800, get 0x70 / set 0x71).
+  - Column Noise Filter, SCNR (get 0x74 / set 0x75).
+  - Pixel Noise Filter, SPNR (get 0x78 / set 0x79).
+  - Bad Pixel Replacement Control (get 0x6C / set 0x6D).
+
+  OEM commands need the 0x4000 protection bit in the command ID [38]. No command to disable SBNUC is documented, and the filter algorithms and their parameters are not published **[unverified]**. Whether these settings survive a power cycle is not stated; the IDD's OEM User Defaults command saves "certain" runtime states to OTP without listing them [38].
+- **Output format.** Raw14 (16-bit words, two MSBs zero) or RGB888 [38]; with AGC disabled and TLinear enabled (the 3.5 default) each pixel is temperature in 0.01 K units, e.g. 30000 = 26.85 °C [36].
+- **Flat-field correction (FFC).** Automatic by default when a shutter is fitted: at startup, every 3 minutes (radiometric default; 5 minutes in the software default) or after a 1.5 K camera-temperature change; "FFC imminent" is flagged 52 frames (about 2 s at 26 Hz) before; FFC takes "less than a second" and the video freezes during it by default; radiometry is invalid during FFC [36, 38]. The mode can be set to manual or external [38]. Each FFC re-estimates the fixed pattern, so a burst should not straddle one.
+
+Consequences for super-resolution: the temporal filter blends frames taken at different poses (ghosting and loss of sub-pixel diversity); the pixel and column filters remove high-frequency content, much like a wider PSF; SBNUC adapts its fixed-pattern estimate from scene motion, so deliberate motion can shift it during a burst (not modeled); bad-pixel replacement fills defects with interpolated values that a reconstruction would treat as real samples. For a capture, turn off the temporal, pixel and column filters and bad-pixel replacement, read TLinear Raw14 with AGC off, keep the camera in high gain, and either switch FFC to manual and trigger it before each burst or start a burst only after an FFC.
+
 ## References
 
 **Primary sources reviewed**
@@ -331,3 +352,9 @@ For the kernel-regression merge, see the unofficial Python implementation of [Wr
 33. leswright1977, mlx90640_python. <https://github.com/leswright1977/mlx90640_python>
 34. RevKarl, MLX90640-python. <https://github.com/RevKarl/MLX90640-python>
 35. Seeed Studio, Seeed_Python_MLX9064x. <https://github.com/Seeed-Studio/Seeed_Python_MLX9064x>
+
+**FLIR Lepton**
+
+36. Teledyne FLIR, Lepton Engineering Datasheet (Rev 200). <https://cdn.sparkfun.com/assets/f/6/3/4/c/Lepton_Engineering_Datasheet_Rev200.pdf>
+37. Teledyne FLIR, Lepton 3 & 3.5 data sheet. <https://www.mouser.com/datasheet/2/227/Lepton3_3_5_Data_Sheet-2580086.pdf>
+38. Teledyne FLIR, Lepton Software Interface Description Document, 110-0144-04 Rev 303. <https://cdn.sparkfun.com/assets/0/6/d/2/e/16465-FLIRLepton-SoftwareIDD.pdf>
