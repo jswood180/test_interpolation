@@ -44,6 +44,15 @@ hybrid is reported only as the alternative (``BTV hybrid`` columns).
     no-spread twin, so compare ``motion dB`` / ``ΔHF still``.
 ``lepton_tau``
     Detector time constant 6 / 12 / 24 ms.
+``lepton_moving``
+    Frames per reconstruction (8 / 16 / 32 / 48, i.e. 0.9-5.5 s at 8.7 Hz)
+    against a warm person-like figure (6 K, about 3 x 9 px) crossing the
+    chart at 0 (absent) / 0.5 / 2 / 8 LR px/s.  The reconstruction is
+    referenced to the latest frame, as a live display would be, with the
+    figure at the window center at that frame's time.  Tremor 0.1 deg (+
+    drift), image-only registration, still twin (with the same figure).
+    ``object PSNR`` is over the figure's trail (everywhere it was during the
+    window, dilated by 1 LR px), ``background PSNR`` over the rest.
 ``lepton_reg``
     Registration only (gyro, gn, hybrid) against scene contrast: textured
     scene at 0.03 / 0.1 / 0.3 / 1 / 3 K RMS, tremor 0.1 and 0.3 deg, with
@@ -98,6 +107,8 @@ MODELS = {
     "lepton25": ("LEPTON25", 0.4, (0.3, 0.4, 0.54, 0.7), "lepton25"),
 }
 CALIBRATED_BIAS = (0.01, -0.01, 0.01)
+WINDOW_FRAMES = (8, 16, 32, 48)
+OBJECT_SPEEDS = (None, 0.5, 2.0, 8.0)  # LR px / s; None = no object
 
 
 def build_cases(quick: bool, seeds: int | None, model: str = "lepton35") -> list[dict]:
@@ -110,7 +121,8 @@ def build_cases(quick: bool, seeds: int | None, model: str = "lepton35") -> list
                     n_frames=16, psf_sigma_px=None, psf_assumed=None, scale=2, contrast_k=None,
                     image_only=False, exposure="bolometer", n_dead=N_DEAD_LEPTON, netd_frame_k=None,
                     temporal_filter_alpha=None, spatial_filter_sigma_px=None, time_constant_s=None,
-                    filters="none", reg_method="gn", gyro_bias_dps=None, gyro="random bias")
+                    filters="none", reg_method="gn", gyro_bias_dps=None, gyro="random bias",
+                    object_speed=None, ref="first", nospread=True)
         base.update(kw)
         for seed in range(n_seed):
             cases.append(dict(base, seed=1000 + seed))
@@ -121,6 +133,7 @@ def build_cases(quick: bool, seeds: int | None, model: str = "lepton35") -> list
         add("lepton_psf", psf_sigma_px=psf_sweep[2], psf_assumed=psf0)
         add("lepton_filters", filters="temporal", **FILTERS["temporal"])
         add("lepton_reg", scene="textured", contrast_k=0.1, gyro_bias_dps=CALIBRATED_BIAS, gyro="calibrated")
+        add("lepton_moving", n_frames=32, object_speed=2.0, ref="last", nospread=False)
         return cases
 
     for scene in ("chart", "people", "textured"):
@@ -134,6 +147,9 @@ def build_cases(quick: bool, seeds: int | None, model: str = "lepton35") -> list
         add("lepton_filters", filters=name, **kw)
     for tau in (0.006, 0.012, 0.024):
         add("lepton_tau", motion="t0.3", time_constant_s=tau)
+    for nf in WINDOW_FRAMES:
+        for v in OBJECT_SPEEDS:
+            add("lepton_moving", n_frames=nf, object_speed=v, ref="last", nospread=False)
     for c in (0.03, 0.1, 0.3, 1.0, 3.0):
         for m in ("t0.1", "t0.3"):
             add("lepton_reg", scene="textured", contrast_k=c, motion=m)
@@ -219,6 +235,37 @@ def side_tables(fr) -> list[str]:
     return out
 
 
+def moving_tables(fr) -> list[str]:
+    s = fr.where(sweep="lepton_moving")
+    if not len(s):
+        return []
+    out = ["### window length vs moving object\n",
+           "Chart scene, tremor 0.1 deg (+ drift), reconstruction of the latest frame.  `bicubic` "
+           "upsamples that frame alone (no history).  PSNR regions: `figure` = where the figure is in "
+           "the latest frame; `trail` = everywhere it was during the window (figure plus ghosts); "
+           "`background` = the rest; `trail area` = trail fraction of the image.  `motion dB` = BTV "
+           "minus its still twin (same figure).  HF is over the whole image.\n"]
+    rows = []
+    for v in OBJECT_SPEEDS:
+        for nf in WINDOW_FRAMES:
+            d = s.where(n_frames=nf, object_speed=v)
+            if not len(d):
+                continue
+            lab = "none" if v is None else f"{v:g}"
+            obj = v is not None
+            na = lambda col: _c(d, col) if obj else "n/a"  # noqa: E731
+            rows.append([lab, str(nf), f"{nf / 8.7:.1f}", _c(d, "btv.psnr"), na("btv.object_now_psnr"),
+                         na("btv.object_psnr"), na("btv.background_psnr"), _c(d, "bicubic.psnr"),
+                         na("bicubic.object_now_psnr"), na("bicubic.object_psnr"), na("average.object_psnr"),
+                         _c(d, "btv.hf_fidelity"), _d(d, "motion_gain_db"), _c(d, "reg.rms_px", 3),
+                         na("btv.object_fraction"), _c(d, "time.btv", 1)])
+    out.append(_t(["speed px/s", "frames", "window s", "BTV", "BTV figure", "BTV trail", "BTV background",
+                   "bicubic", "bicubic figure", "bicubic trail", "average trail", "HF BTV", "motion dB",
+                   "gn RMS px", "trail area", "BTV s"], rows))
+    out.append("")
+    return out
+
+
 def reg_tables(fr) -> list[str]:
     s = fr.where(sweep="lepton_reg")
     if not len(s):
@@ -284,6 +331,7 @@ def write_markdown(fr, path: Path, meta: dict) -> None:
     lines += central_tables(fr)
     lines += ["## Side sweeps", ""]
     lines += side_tables(fr)
+    lines += moving_tables(fr)
     lines += reg_tables(fr)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -297,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--jobs", type=int, default=None)
     ap.add_argument("--sweeps", default=None,
                     help="comma-separated subset: lepton_central,lepton_psf,lepton_netd,lepton_filters,lepton_tau,"
-                         "lepton_reg")
+                         "lepton_moving,lepton_reg")
     args = ap.parse_args(argv)
     if args.out is None:
         if args.quick:

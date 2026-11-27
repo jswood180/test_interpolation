@@ -60,6 +60,7 @@ from .types import (
     GyroConfig,
     MotionConfig,
     MotionTrace,
+    MovingObject,
     Scene,
     SensorConfig,
     Subpage,
@@ -77,6 +78,8 @@ __all__ = [
     "BOLOMETER_TRUNCATION",
     "bolometer_sample_times",
     "frame_sample_times",
+    "render_moving_object",
+    "object_trail_mask",
 ]
 
 EXPOSURE_SAMPLES_HZ: float = 2000.0
@@ -321,18 +324,13 @@ def _staggered_signal(source, sensor: SensorConfig, B: np.ndarray, read: np.ndar
     return m.mean(axis=0), true_shift, float(np.mean(np.any(out, axis=0)[read]))
 
 
-def _rolling_signal(source, sensor: SensorConfig, B: np.ndarray, times: np.ndarray,
-                    margin: int, hr: int) -> tuple[np.ndarray, np.ndarray, float]:
-    """Signal of one internal bolometer frame with per-row pose paths.
+def _sample_layer(sensor: SensorConfig, B: np.ndarray, sh: np.ndarray, roll: np.ndarray,
+                  margin: int, hr: int) -> np.ndarray:
+    """Mean footprint value per pixel over per-row pose samples.
 
-    ``times`` is ``(rows, S)`` (:func:`bolometer_sample_times`).  Returns
-    ``(signal (rows, cols), mean shift (2,), oob_fraction)``.
+    ``sh`` is ``(rows, S, 2)`` scene-coordinate shifts, ``roll`` ``(rows, S)``.
     """
     rows, cols = sensor.shape
-    S = times.shape[1]
-    ang = source.angles_at(times.ravel()).reshape(rows, S, 3)
-    sh = _motion.angles_to_shift(ang[..., :2], sensor)  # (rows, S, 2)
-    roll = ang[..., 2]
     if np.any(roll != 0.0):
         jj, iii = np.meshgrid(np.arange(cols, dtype=float), np.arange(rows, dtype=float))
         cx, cy = cols / 2.0, rows / 2.0
@@ -342,8 +340,8 @@ def _rolling_signal(source, sensor: SensorConfig, B: np.ndarray, times: np.ndarr
         yc = cy + s_ * (jj + 0.5 - cx) + c * (iii + 0.5 - cy)
         X0 = (xc - 0.5 + sh[:, :, 0].T[:, :, None] + margin) * hr
         Y0 = (yc - 0.5 + sh[:, :, 1].T[:, :, None] + margin) * hr
-        m, out = _bilinear(B, X0, Y0)
-        return m.mean(axis=0), sh.reshape(-1, 2).mean(axis=0), float(np.mean(np.any(out, axis=0)))
+        m, _ = _bilinear(B, X0, Y0)
+        return m.mean(axis=0)
     signal = np.empty((rows, cols))
     base_x = (np.arange(cols) + margin) * hr
     for i in range(rows):
@@ -351,12 +349,83 @@ def _rolling_signal(source, sensor: SensorConfig, B: np.ndarray, times: np.ndarr
         Y = np.clip((i + margin) * hr + offs[:, 1], 0, B.shape[0] - 1)
         X = np.clip(base_x[:, None] + offs[None, :, 0], 0, B.shape[1] - 1)
         signal[i] = B[Y[None, :], X] @ w
+    return signal
+
+
+def _rolling_signal(source, sensor: SensorConfig, B: np.ndarray, times: np.ndarray,
+                    margin: int, hr: int, obj=None) -> tuple[np.ndarray, np.ndarray, float]:
+    """Signal of one internal bolometer frame with per-row pose paths.
+
+    ``times`` is ``(rows, S)`` (:func:`bolometer_sample_times`).  ``obj`` is
+    an optional moving-object layer ``(B_obj, margin_obj, MovingObject)``,
+    sampled at the camera shift minus the object's displacement at each
+    sample time.  Returns ``(signal (rows, cols), mean camera shift (2,),
+    oob_fraction)``.
+    """
+    rows, cols = sensor.shape
+    S = times.shape[1]
+    ang = source.angles_at(times.ravel()).reshape(rows, S, 3)
+    sh = _motion.angles_to_shift(ang[..., :2], sensor)  # (rows, S, 2)
+    roll = ang[..., 2]
+    signal = _sample_layer(sensor, B, sh, roll, margin, hr)
+    if obj is not None:
+        B_o, m_o, mo = obj
+        signal = signal + _sample_layer(sensor, B_o, sh - mo.displacement(times), roll, m_o, hr)
     bad = (np.abs(sh[..., 0]) > margin) | (np.abs(sh[..., 1]) > margin)
     return signal, sh.reshape(-1, 2).mean(axis=0), float(np.mean(bad))
 
 
+def render_moving_object(mo: MovingObject, shape: tuple[int, int], hr: int,
+                         duration_s: float) -> tuple[np.ndarray, int]:
+    """HR image of the object at its ``t = 0`` position on a canvas whose
+    margin covers its whole path over ``duration_s`` (plus camera motion).
+    Returns ``(image, margin_lr)``."""
+    rows, cols = shape
+    reach = mo.speed_px_s * duration_s + float(np.hypot(*mo.start_px)) + mo.extent_px()
+    m = int(np.ceil(reach)) + 8
+    H, W = (rows + 2 * m) * hr, (cols + 2 * m) * hr
+    x = (np.arange(W) + 0.5) / hr - m  # LR scene coords of HR px centers
+    y = (np.arange(H) + 0.5) / hr - m
+    X, Y = np.meshgrid(x, y)
+    cx, cy = cols / 2.0 + mo.start_px[0], rows / 2.0 + mo.start_px[1]
+    ax, ay = mo.body_px
+    rb = np.hypot((X - cx) / ax, (Y - cy) / ay)
+    d_body = (rb - 1.0) * min(ax, ay)
+    hx, hy = cx, cy - ay - mo.head_radius_px * 0.9
+    d_head = np.hypot(X - hx, Y - hy) - mo.head_radius_px
+    d = np.minimum(d_body, d_head)
+    img = mo.delta_k * np.clip(0.5 - d / max(mo.edge_px, 1e-6), 0.0, 1.0)
+    return img, m
+
+
+def object_trail_mask(capture: Capture, scale: int, ref_index: int, level: float = 0.05,
+                      dilate_px: float = 1.0, frames=None) -> np.ndarray | None:
+    """Boolean ``(24 s, 32 s)`` mask on reference frame ``ref_index``'s grid of
+    everywhere the moving object was during the capture (its footprint at
+    every frame's mean sample time, above ``level * delta_k``), dilated by
+    ``dilate_px`` LR px: where ghosting and smearing show up.  ``frames``
+    restricts it to those frame indices (``[ref_index]``: where the object is
+    now).  None without a moving object."""
+    info = capture.meta.get("moving_object")
+    if info is None:
+        return None
+    mo, layer, m_o = info["cfg"], info["layer_hr"], info["margin_lr"]
+    ref = capture.ref_shift(ref_index)
+    mask = np.zeros((capture.sensor.shape[0] * scale, capture.sensor.shape[1] * scale), dtype=bool)
+    times = info["frame_times"] if frames is None else info["frame_times"][list(frames)]
+    for t in times:
+        d = mo.displacement(t)
+        o = box_sample(layer, capture.hr_factor, m_o, capture.sensor.shape, scale=scale,
+                       shift=(float(ref[0] - d[0]), float(ref[1] - d[1])))
+        mask |= o > level * mo.delta_k
+    if dilate_px > 0:
+        mask = ndimage.binary_dilation(mask, iterations=max(1, int(round(dilate_px * scale))))
+    return mask
+
+
 def _bolometer_subpages(source, sensor: SensorConfig, B: np.ndarray, K: int, margin: int, hr: int,
-                        fpn: np.ndarray, dead_mask: np.ndarray, rng_noise) -> tuple[list[Subpage], list[float]]:
+                        fpn: np.ndarray, dead_mask: np.ndarray, rng_noise,
+                        obj=None) -> tuple[list[Subpage], list[float]]:
     """All output frames of a bolometer capture (see the module docstring)."""
     rows, cols = sensor.shape
     sigma_raw = sensor.netd_frame_k if sensor.netd_frame_k is not None else sensor.noise_sigma_k
@@ -365,7 +434,7 @@ def _bolometer_subpages(source, sensor: SensorConfig, B: np.ndarray, K: int, mar
     def internal(j: int):
         if j not in cache:
             t = bolometer_sample_times(sensor, _internal_frame_start(sensor, j))
-            sig, sh, ob = _rolling_signal(source, sensor, B, t, margin, hr)
+            sig, sh, ob = _rolling_signal(source, sensor, B, t, margin, hr, obj)
             noisy = sig + fpn + rng_noise.standard_normal((rows, cols)) * sigma_raw
             cache[j] = (noisy, sh, ob)
         return cache[j]
@@ -401,7 +470,7 @@ def _bolometer_subpages(source, sensor: SensorConfig, B: np.ndarray, K: int, mar
 
 def simulate_capture(scene_hr: np.ndarray | Scene, sensor: SensorConfig,
                      motion_cfg: MotionConfig | MotionTrace | None, gyro_cfg: GyroConfig | None,
-                     n_frames: int, seed: int) -> Capture:
+                     n_frames: int, seed: int, *, moving: MovingObject | None = None) -> Capture:
     """Simulate ``n_frames`` full frames (``K = n_frames * sensor.subpages_per_frame``
     subpages: 2 per frame for the MLX, 1 for ``readout="full"``).
 
@@ -411,6 +480,9 @@ def simulate_capture(scene_hr: np.ndarray | Scene, sensor: SensorConfig,
     stream), an explicit :class:`MotionTrace` (e.g. from
     :func:`mlx_sr.motion.trace_from_shifts`), or None for no motion.
     ``gyro_cfg``: None for no gyro.
+    ``moving``: an optional :class:`MovingObject` (bolometer mode only);
+    stored in ``capture.meta["moving_object"]`` and included in
+    :func:`truth_at_scale` at the reference frame's time.
     """
     if n_frames < 1:
         raise ValueError("n_frames must be >= 1")
@@ -459,8 +531,17 @@ def simulate_capture(scene_hr: np.ndarray | Scene, sensor: SensorConfig,
 
     subpages: list[Subpage] = []
     oob = []
+    obj = None
+    mo_info = None
+    if moving is not None:
+        if sensor.exposure != "bolometer":
+            raise ValueError("moving objects are only implemented with exposure='bolometer'")
+        layer, m_o = render_moving_object(moving, sensor.shape, hr, duration)
+        layer_blur = ndimage.gaussian_filter(layer, sigma_hr, mode="constant", truncate=4.0) if sigma_hr > 0 else layer
+        obj = (_footprint_means(layer_blur, hr), m_o, moving)
+        mo_info = dict(cfg=moving, layer_hr=layer, margin_lr=m_o)
     if sensor.exposure == "bolometer":
-        subpages, oob = _bolometer_subpages(source, sensor, B, K, margin, hr, fpn, dead_mask, rng_noise)
+        subpages, oob = _bolometer_subpages(source, sensor, B, K, margin, hr, fpn, dead_mask, rng_noise, obj)
         K = 0  # skip the MLX loop
     elif sensor.readout == "full":
         raise ValueError("readout='full' is only implemented with exposure='bolometer'")
@@ -532,6 +613,11 @@ def simulate_capture(scene_hr: np.ndarray | Scene, sensor: SensorConfig,
     meta = dict(scene=scene_meta, seed=seed, n_frames=n_frames, duration_s=duration,
                 noise_sigma_k=sigma_n, motion_cfg=motion_cfg if not isinstance(motion_cfg, MotionTrace) else None,
                 gyro_cfg=gyro_cfg, oob_fraction=oob_fraction)
+    if mo_info is not None:
+        # The object's time for each frame: the frame's response-weighted mean sample time.
+        mo_info["frame_times"] = np.array([w @ t for t, w in (frame_sample_times(sensor, k)
+                                                              for k in range(len(subpages)))])
+        meta["moving_object"] = mo_info
     return Capture(subpages=subpages, gyro=gyro, sensor=sensor, scene_hr=img, hr_factor=hr,
                    margin_lr=margin, dead_mask=dead_mask, fpn=fpn, motion=truth_trace, meta=meta)
 
@@ -550,8 +636,17 @@ def truth_at_scale(capture: Capture, scale: int, shift: tuple[float, float] | np
         raise ValueError("pass either shift or ref_index, not both")
     if shift is None:
         shift = capture.ref_shift(ref_index) if ref_index is not None else (0.0, 0.0)
-    return box_sample(capture.scene_hr, capture.hr_factor, capture.margin_lr, capture.sensor.shape,
-                      scale=scale, shift=(float(shift[0]), float(shift[1])))
+    out = box_sample(capture.scene_hr, capture.hr_factor, capture.margin_lr, capture.sensor.shape,
+                     scale=scale, shift=(float(shift[0]), float(shift[1])))
+    info = capture.meta.get("moving_object")
+    if info is not None:
+        # The object where it is at the reference frame's time (frame 0
+        # unless ref_index is given).
+        t = info["frame_times"][0 if ref_index is None else ref_index]
+        d = info["cfg"].displacement(t)
+        out = out + box_sample(info["layer_hr"], capture.hr_factor, info["margin_lr"], capture.sensor.shape,
+                               scale=scale, shift=(float(shift[0] - d[0]), float(shift[1] - d[1])))
+    return out
 
 
 def merge_subpages(a: Subpage, b: Subpage) -> tuple[np.ndarray, np.ndarray]:

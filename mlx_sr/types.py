@@ -148,6 +148,7 @@ __all__ = [
     "SensorConfig",
     "MotionConfig",
     "GyroConfig",
+    "MovingObject",
     "Subpage",
     "GyroTrace",
     "MotionTrace",
@@ -518,6 +519,41 @@ class MotionTrace:
         if self.roll is None:
             return np.zeros_like(tt)
         return np.interp(tt, self.t, self.roll)
+
+
+@dataclass(frozen=True)
+class MovingObject:
+    """A warm figure moving across the scene during a capture (bolometer mode).
+
+    A person-like shape (elliptical body plus round head) ``delta_k``
+    warmer than whatever it covers, added to the scene as a separate layer
+    (additive, so the background's texture shows through it; adequate for
+    a warm object on the scenes used here).  Geometry is in LR px of the
+    sensor, relative to the scene center at ``t = 0``; the object moves at a
+    constant ``velocity_px_s`` in scene coordinates.  The truth used for
+    scoring has the object where it is at the reference frame's mean
+    sample time (see :func:`mlx_sr.sensor.truth_at_scale`).
+    """
+
+    delta_k: float = 6.0
+    body_px: tuple[float, float] = (1.6, 3.2)  # body semi-axes (x, y)
+    head_radius_px: float = 1.1
+    start_px: tuple[float, float] = (0.0, 1.0)  # body center offset from the scene center at t = 0
+    velocity_px_s: tuple[float, float] = (2.0, 0.0)
+    edge_px: float = 0.3  # soft edge width
+
+    @property
+    def speed_px_s(self) -> float:
+        return float(math.hypot(*self.velocity_px_s))
+
+    def displacement(self, t: np.ndarray) -> np.ndarray:
+        """``(..., 2)`` displacement from the ``t = 0`` position."""
+        t = np.asarray(t, float)
+        return t[..., None] * np.asarray(self.velocity_px_s, float)
+
+    def extent_px(self) -> float:
+        """Distance from the body center to the farthest point of the figure."""
+        return float(max(self.body_px[0], self.body_px[1] + 2.0 * self.head_radius_px) + self.edge_px)
 
 
 @dataclass(kw_only=True)

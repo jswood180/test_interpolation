@@ -306,7 +306,7 @@ controls and significance rule, and `SensorConfig.lepton25()` the Lepton
 2.5 (see "Lepton 2.5" below). Results are in
 [docs/results/lepton/results.md](docs/results/lepton/results.md) (3.5) and
 [docs/results/lepton25/results.md](docs/results/lepton25/results.md) (2.5),
-280 cases each, 5 seeds (`scripts/run_lepton_benchmark.py`). The sensor
+360 cases each, 5 seeds (`scripts/run_lepton_benchmark.py`). The sensor
 facts and their sources are in [docs/RESEARCH.md](docs/RESEARCH.md)
 section 10.
 
@@ -533,6 +533,78 @@ The current hybrid is also worse than image-only on high-contrast scenes
 registration when the scene allows and fall back to the gyro when it
 doesn't.
 
+### Moving objects and window length
+
+The `lepton_moving` sweep (both Leptons) reconstructs the *latest* frame,
+as a live display would, from windows of 8 / 16 / 32 / 48 frames (0.9-5.5
+s at 8.7 Hz). The chart has a warm person-like figure (6 K, about 3 x 9
+px) crossing it at 0.5, 2 or 8 LR px/s, at the center of the window in the
+latest frame. On the 3.5 those speeds are 0.2, 0.8 and 3.1 deg/s: about
+someone fidgeting nearby, walking about 100 m away (1.4 m/s) and walking
+about 25 m away. Someone walking across the view a few meters away (about
+16 deg/s, 40 px/s) would cross the 32 px window in under a second and was
+not simulated. The simulator renders the
+figure as a separate layer, so each row of each frame sees it where it was
+at that row's sample time; the truth has it where it is at the latest
+frame. PSNR is split three ways: over the figure's footprint now
+(`figure`), everywhere it was during the window (figure plus ghosts,
+`trail`), and the rest (`background`). Chart scene, tremor 0.1 deg plus
+drift, 5 seeds, image-only registration.
+
+| sensor | figure speed | frames | PSNR BTV | figure: BTV / bicubic | background BTV | HF BTV | registration px |
+|---|---|---|---|---|---|---|---|
+| 3.5 | none | 8 / 16 / 32 / 48 | 29.75 / 30.50 / 30.60 / 30.37 | n/a | n/a | 0.37 / 0.57 / 0.69 / 0.71 | 0.03-0.04 |
+| 3.5 | 0.5 px/s | 8 / 16 / 32 / 48 | 29.23 / 29.22 / 27.63 / 26.94 | 24.9 / 23.9 / 20.6 / 19.4 vs 19.6-21.5 | 29.5-30.4 | 0.30 / 0.32 / 0.26 / 0.43 | 0.04-0.07 |
+| 3.5 | 2 px/s | 8 / 16 / 32 / 48 | 27.60 / 26.66 / 26.58 / 26.94 | 20.5 / 18.9 / 18.6 / 19.3 vs 19.7-21.4 | 28.9-30.0 | 0.10 / 0.06 / 0.27 / 0.55 | 0.05-0.10 |
+| 3.5 | 8 px/s | 8 / 16 / 32 / 48 | 25.06 / 27.10 / 27.38 / 27.33 | 18.8-19.5 vs 19.1-20.1 | 27.6-29.4 | -0.01 / 0.35 / 0.67 / 0.70 | **1.55** / 0.52 / 0.07 / 0.05 |
+| 2.5 | none | 8 / 16 / 32 / 48 | 29.93 / 30.50 / 30.79 / 30.68 | n/a | n/a | 0.73 / 0.77 / 0.78 / 0.74 | 0.04-0.05 |
+| 2.5 | 0.5 px/s | 8 / 16 / 32 / 48 | 29.67 / 29.20 / 26.80 / **23.60** | 28.6 / 24.2 / 18.9 / 14.3 vs 20.7-22.2 | 29.5-30.4 | 0.72 / 0.52 / -0.49 / **-3.63** | 0.05-0.07 |
+| 2.5 | 2 px/s | 8 / 16 / 32 / 48 | 27.63 / 26.26 / 25.67 / 26.37 | 21.2 / 18.2 / 17.7 / 19.2 vs 20.7-22.0 | 28.2-30.3 | 0.36 / 0.05 / -0.89 / 0.51 | 0.05-0.09 |
+| 2.5 | 8 px/s | 8 / 16 / 32 / 48 | 26.61 / 27.28 / 27.35 / 27.49 | 19.3-19.5 vs 19.6-20.1 | 29.1-29.8 | 0.47 / 0.77 / 0.77 / 0.74 | 0.33 / 0.07 / 0.06 / 0.06 |
+
+Full tables (trail PSNR, motion dB against the still twin, trail area,
+spread of each value) are in the two results files.
+
+- **On a still scene, more frames help up to about 32.** The 3.5's HF rises
+  0.37 → 0.57 → 0.69 → 0.71 from 8 to 48 frames while PSNR stays near
+  30.5 dB. The 2.5 is already at 0.73 with 8 frames.
+- **A moving figure is the weak point.** In the latest frame, BTV draws the
+  figure about as well as upscaling that frame alone (bicubic), and worse
+  as the window grows: on the 3.5 at 0.5 px/s it falls from 24.9 dB (8
+  frames) to 19.4 dB (48). Only a slow figure with a short window does
+  clearly better than bicubic (3.5: 24.9 against 19.6 dB; 2.5: 28.6
+  against 20.7 dB at 8 frames). Elsewhere the fused figure is smeared and
+  ghosted along its trail, which grows to a third of the image at 8 px/s.
+- **The background keeps its gain** at every speed and window length
+  (28-30 dB, against 20-24 dB for bicubic over the whole image).
+- **A slow figure in a long window is the worst case.** It stays in nearly
+  the same place, so the reconstruction treats it as scene. On the 2.5, 48
+  frames at 0.5 px/s left BTV below bicubic overall (23.60 against 23.64
+  dB) and destabilized it in some seeds (HF -3.63 ± 2.50). The 3.5 degraded
+  less (26.94 dB).
+- **A fast figure can break image registration in short windows.** At 8
+  px/s with 8 frames, the RMS registration error averaged 1.55 ± 2.06 px on
+  the 3.5 and 0.33 ± 0.60 px on the 2.5: a few seeds failed, presumably by
+  locking onto the figure. Longer windows dilute it (0.05-0.07 px at 32-48
+  frames).
+- **The output rate is independent of the window.** A sliding window can
+  output at any rate; the window length sets the trade-off above.
+
+**Deghosting is not free.** In a one-off experiment (not in the benchmark)
+I replaced BTV with the latest frame's bicubic upscale everywhere the
+figure had been, using the true trail as a perfect mask. That helped at 2
+px/s with 32 frames (3.5: 26.58 → 27.05 dB; 2.5: 25.67 → 27.97 dB). But it
+lost 0.5-1.7 dB with a slow figure in a short window and with a fast
+figure, because a single aliased frame is a poor substitute over a large
+trail. A better design would fuse a short window of recent frames
+(4-8) in regions that change and the long window elsewhere, or track and
+motion-compensate the moving object. Neither is implemented.
+
+**Recommendation:** use about 16 frames (1.8 s) on the 3.5 and 8-16 on
+the 2.5 when anything in the scene may move, and 32 only for scenes known
+to be still. Detecting moving regions and falling back to fewer frames
+there is the next thing to build.
+
 ### Next steps for hardware (Lepton)
 
 1. Over CCI, turn off the temporal filter, SCNR, SPNR and bad-pixel
@@ -577,7 +649,7 @@ python scripts/run_lepton_benchmark.py --model lepton25  # Lepton 2.5 sweeps: do
 python scripts/run_lepton_benchmark.py --quick           # Lepton smoke run, written to a new temp directory
 ```
 
-Each full Lepton benchmark (280 cases) took 7-8 minutes on 2 worker processes.
+Each full Lepton benchmark (360 cases) took 11-14 minutes on 2 worker processes.
 The full MLX90640 benchmark (690 cases) took 99 s on 31 worker processes; use
 `--jobs N` to limit the processes, `--sweeps central,k,refresh,psf,scale,reg,exposure`
 to run a subset and `--full-csv` to also write every metric column. It runs all

@@ -105,8 +105,9 @@ from . import metrics as M
 from .motion import angles_to_shift
 from .reconstruct import reconstruct
 from .registration import CONF_REF, register
-from .sensor import frame_sample_times, simulate_capture, truth_at_scale
-from .types import Capture, GyroConfig, MotionConfig, MotionTrace, Registration, Scene, SensorConfig
+from .sensor import frame_sample_times, object_trail_mask, simulate_capture, truth_at_scale
+from .types import (Capture, GyroConfig, MotionConfig, MotionTrace, MovingObject, Registration, Scene,
+                    SensorConfig)
 
 __all__ = ["run_pipeline", "run_case", "evaluate_image", "infer_ref_index", "flatten_result",
            "truth_highband_rms", "motion_diagnostics", "nospread_trace", "DEFAULT_BASELINES", "MTF_FREQS", "HF_MIN_RMS_K"]
@@ -288,6 +289,14 @@ def run_pipeline(capture: Capture, registration: Registration | None, method: st
     hf_rms = truth_highband_rms(truth, scale, border)
     report_hf = bool(np.isfinite(hf_rms) and hf_rms >= HF_MIN_RMS_K)
 
+    # Moving object: score the region it passed through (ghosts, smear) and
+    # the rest separately.
+    trail = object_trail_mask(capture, scale, r)
+    if trail is not None:
+        now = object_trail_mask(capture, scale, r, frames=[r])
+        inner = np.zeros_like(trail)
+        inner[border:-border, border:-border] = True
+
     jobs: list[tuple[str, str, np.ndarray | None]] = [("bicubic", "bicubic", None)]
     if est is not None:
         for m in [method, *baselines]:
@@ -316,6 +325,13 @@ def run_pipeline(capture: Capture, registration: Registration | None, method: st
                                        data_range=data_range, border=border, keep_curve=keep_curves,
                                        report_hf=report_hf)
         metrics[name]["runtime_s"] = timings[name]
+        if trail is not None:
+            for key, msk in (("object_psnr", trail & inner), ("object_now_psnr", now & inner),
+                             ("background_psnr", ~trail & inner)):
+                e = (rec.image - truth)[msk]
+                mse = float(np.mean(e ** 2)) if e.size else float("nan")
+                metrics[name][key] = float(10 * np.log10(data_range ** 2 / mse)) if mse > 0 else float("inf")
+            metrics[name]["object_fraction"] = float(np.mean(trail[inner]))
         recons[name] = rec
 
     main = method if method in metrics else f"{method}@true"
@@ -361,8 +377,15 @@ def run_case(scene: Scene, sensor: SensorConfig, motion_cfg: MotionConfig | None
              gyro_cfg: GyroConfig | None, n_frames: int, seed: int, *,
              reg_method: str | None = None, method: str = "btv", scale: int = 2,
              ref_index: int = 0, reg_kw: dict | None = None, still_control: bool | Iterable[str] = False,
-             nospread_control: bool | Iterable[str] = False, **pipeline_kw) -> dict[str, Any]:
+             nospread_control: bool | Iterable[str] = False, moving: MovingObject | None = None,
+             **pipeline_kw) -> dict[str, Any]:
     """Simulate a capture, register it and run :func:`run_pipeline`.
+
+    ``moving``: an optional :class:`MovingObject` in the scene (the twins
+    keep it, so they differ only in camera motion); the metrics then also
+    hold ``object_psnr`` (over the object's trail, see
+    :func:`mlx_sr.sensor.object_trail_mask`), ``object_now_psnr`` (over its
+    footprint in the reference frame) and ``background_psnr``.
 
     ``reg_method`` defaults to ``"hybrid"`` when a gyro is simulated and
     ``"gn"`` otherwise.  Adds ``capture``, ``reg_method`` and the timings
@@ -381,7 +404,7 @@ def run_case(scene: Scene, sensor: SensorConfig, motion_cfg: MotionConfig | None
     like-for-like spread effect.
     """
     t0 = time.perf_counter()
-    cap = simulate_capture(scene, sensor, motion_cfg, gyro_cfg, n_frames, seed)
+    cap = simulate_capture(scene, sensor, motion_cfg, gyro_cfg, n_frames, seed, moving=moving)
     t1 = time.perf_counter()
     if reg_method is None:
         reg_method = "hybrid" if cap.gyro is not None else "gn"
@@ -396,7 +419,7 @@ def run_case(scene: Scene, sensor: SensorConfig, motion_cfg: MotionConfig | None
         names = [method] if still_control is True else list(still_control)
         if method not in names:
             names.insert(0, method)
-        twin = simulate_capture(scene, sensor, MotionConfig.still(), None, n_frames, seed)
+        twin = simulate_capture(scene, sensor, MotionConfig.still(), None, n_frames, seed, moving=moving)
         ctl = run_pipeline(twin, None, method, scale, ref_index=ref_index, baselines=(),
                            oracle=names, recon_kw=pipeline_kw.get("recon_kw"),
                            keep_curves=pipeline_kw.get("keep_curves", False),
@@ -415,7 +438,7 @@ def run_case(scene: Scene, sensor: SensorConfig, motion_cfg: MotionConfig | None
         names = [method] if nospread_control is True else list(nospread_control)
         if method not in names:
             names.insert(0, method)
-        twin = simulate_capture(scene, sensor, nospread_trace(cap), None, n_frames, seed)
+        twin = simulate_capture(scene, sensor, nospread_trace(cap), None, n_frames, seed, moving=moving)
         ctl = run_pipeline(twin, None, method, scale, ref_index=ref_index, baselines=(),
                            oracle=names, recon_kw=pipeline_kw.get("recon_kw"),
                            keep_curves=pipeline_kw.get("keep_curves", False),

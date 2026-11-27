@@ -180,8 +180,8 @@ def run_one(case: dict) -> dict:
     from mlx_sr import metrics as M
     from mlx_sr.pipeline import flatten_result, run_case, run_pipeline
     from mlx_sr.registration import register
-    from mlx_sr.sensor import simulate_capture
-    from mlx_sr.types import GyroConfig, MotionConfig
+    from mlx_sr.sensor import frame_sample_times, simulate_capture
+    from mlx_sr.types import GyroConfig, MotionConfig, MovingObject
 
     warnings.simplefilter("ignore", RuntimeWarning)
     t0 = time.perf_counter()
@@ -215,7 +215,17 @@ def run_one(case: dict) -> dict:
     central = case["sweep"] in ("central", "lepton_central")
     # The temporal filter mixes overlapping frames, so there is no no-spread
     # twin for it (see mlx_sr.pipeline.nospread_trace); the still twin remains.
-    nospread = False if sensor.temporal_filter_alpha is not None else ("btv",)
+    nospread = False if (sensor.temporal_filter_alpha is not None or case.get("nospread") is False) else ("btv",)
+    # Moving object (Lepton window sweep): a warm figure crossing the scene
+    # at object_speed px/s, at the window center at the reference frame's
+    # time.  ref="last" references the latest frame, as a live display does.
+    K = sensor.subpages_per_frame * case["n_frames"]
+    ref_index = K - 1 if case.get("ref") == "last" else 0
+    moving = None
+    if case.get("object_speed") is not None:
+        ts, ws = frame_sample_times(sensor, ref_index)
+        v = float(case["object_speed"])
+        moving = MovingObject(velocity_px_s=(v, 0.0), start_px=(-v * float(ws @ ts), 1.0))
     main_reg = case.get("reg_method", "hybrid")
     alt_reg = "gn" if main_reg == "hybrid" else "hybrid"
     res = run_case(scene, sensor, motion, gyro_cfg, case["n_frames"], case["seed"],
@@ -223,7 +233,7 @@ def run_one(case: dict) -> dict:
                    baselines=BASELINES if central else ("bicubic", "average"),
                    oracle=ORACLE if central else ("btv",),
                    still_control=STILL if central else ("btv",),
-                   nospread_control=nospread,
+                   nospread_control=nospread, ref_index=ref_index, moving=moving,
                    recon_kw=recon_kw, keep_curves=central)
     row.update(flatten_result(res))
     row["oob_fraction"] = res["capture"].meta["oob_fraction"]
@@ -355,7 +365,7 @@ class _Col(list):
         return np.asarray(self, dtype=float)
 
 
-CSV_METRICS = ("psnr", "hf_fidelity")
+CSV_METRICS = ("psnr", "hf_fidelity", "object_psnr", "object_now_psnr", "background_psnr", "object_fraction")
 """Per-reconstruction metrics kept in the compact ``results.csv`` for every reconstruction."""
 
 CSV_MAIN = ("bicubic", "average", "btv")

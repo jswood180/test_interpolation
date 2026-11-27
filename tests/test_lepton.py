@@ -267,3 +267,52 @@ def test_lepton25_static_ideal(chart):
     cap = simulate_capture(chart, s, None, None, n_frames=2, seed=0)
     for sp in cap.subpages:
         np.testing.assert_allclose(sp.values, truth_at_scale(cap, 1), atol=1e-9)
+
+
+# Moving objects ------------------------------------------------------------------
+
+
+def test_moving_object_follows_its_path():
+    from mlx_sr.types import MovingObject
+
+    s = _clean()
+    flat = np.full((36 * 8, 44 * 8), 25.0)
+    cols = np.arange(32) + 0.5
+    for v in (0.2, 2.0):
+        mo = MovingObject(velocity_px_s=(v, 0.0), start_px=(-4.0, 1.0))
+        cap = simulate_capture(flat, s, None, None, 16, 0, moving=mo)
+        ft = cap.meta["moving_object"]["frame_times"]
+        for k in (0, 15):
+            obj = truth_at_scale(cap, 1, ref_index=k) - 25.0
+            fr = cap.subpages[k].values - 25.0
+            assert (obj * cols).sum() / obj.sum() == pytest.approx(16 - 4 + v * ft[k], abs=0.01)
+            assert (fr * cols).sum() / fr.sum() == pytest.approx(16 - 4 + v * ft[k], abs=0.01)
+            # Up to smear within the response and the rolling-row lag.
+            assert np.abs(fr - obj).max() < 0.01 * max(v, 1.0) + 1e-3
+
+
+def test_moving_object_trail_and_metrics(chart):
+    from mlx_sr.sensor import object_trail_mask
+    from mlx_sr.types import MovingObject
+
+    s = SensorConfig.lepton35(n_dead=7)
+    mo = MovingObject(velocity_px_s=(2.0, 0.0), start_px=(-2.0, 1.0))
+    res = run_case(chart, s, MotionConfig.natural(0.1), None, 16, 1000, reg_method="gn", ref_index=15,
+                   baselines=("average",), oracle=False, still_control=("btv",), moving=mo)
+    cap = res["capture"]
+    trail = object_trail_mask(cap, 2, 15)
+    still = object_trail_mask(simulate_capture(chart, s, None, None, 16, 1000,
+                                               moving=MovingObject(velocity_px_s=(0.0, 0.0))), 2, 15)
+    assert trail.sum() > 1.5 * still.sum()  # the trail is longer than the figure
+    m = res["metrics"]
+    for name in ("bicubic", "average", "btv", "btv@still"):
+        assert np.isfinite(m[name]["object_psnr"]) and np.isfinite(m[name]["background_psnr"])
+    # Fusing frames of a moving figure ghosts it: BTV is worse on the trail than off it.
+    assert m["btv"]["object_psnr"] < m["btv"]["background_psnr"] - 3.0
+
+
+def test_moving_object_needs_bolometer(chart):
+    from mlx_sr.types import MovingObject
+
+    with pytest.raises(ValueError):
+        simulate_capture(chart, SensorConfig.bab(), None, None, 2, 0, moving=MovingObject())
