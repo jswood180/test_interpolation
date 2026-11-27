@@ -605,6 +605,26 @@ the 2.5 when anything in the scene may move, and 32 only for scenes known
 to be still. Detecting moving regions and falling back to fewer frames
 there is the next thing to build.
 
+### Live implementation on a Lepton 2.5
+
+A real-time version runs in the web viewer of
+[lepton_thermal](https://github.com/jswood180/lepton_thermal/tree/feature/super-resolution)
+(`lepton_superres.py`, Lepton 2.5 on a Raspberry Pi 5). It is a lighter method
+than the one benchmarked here, chosen to fit one frame period: Gauss-Newton
+translation against the median of the registered window, then iterative
+back-projection on a 2x to 4x grid, image-only (no gyro). It applies the
+findings above as a gate that must pass before the result is shown: scene
+contrast of at least 0.3 K, enough sub-pixel spread in the shifts, a bounded
+frame-to-frame speed, a mostly static scene, and a window that is emptied
+whenever the shutter closes. Where the newest frame disagrees with the older
+ones, the output falls back to the newest frame alone.
+
+Its status so far: it roughly halves the error of single-frame upscaling on
+that project's own simulated frames, and its gate has been checked on the real
+camera fixed in place. The gain on the hand-held camera has not been measured,
+and the PSF (0.4 px, as assumed here) has not been measured either. It does
+not use this package, so the numbers in this README do not transfer to it.
+
 ### Next steps for hardware (Lepton)
 
 1. Over CCI, turn off the temporal filter, SCNR, SPNR and bad-pixel
